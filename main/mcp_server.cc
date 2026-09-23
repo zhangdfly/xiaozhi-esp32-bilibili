@@ -344,6 +344,11 @@ void McpServer::AddTool(const std::string& name, const std::string& description,
     AddTool(std::make_unique<McpTool>(name, description, properties, std::move(callback)));
 }
 
+void McpServer::AddAsyncTool(const std::string& name, const std::string& description,
+                             const PropertyList& properties, AsyncToolCallback callback) {
+    AddTool(std::make_unique<McpTool>(name, description, properties, std::move(callback)));
+}
+
 void McpServer::AddUserOnlyTool(const std::string& name, const std::string& description,
                                 const PropertyList& properties, ToolCallback callback) {
     auto tool = std::make_unique<McpTool>(name, description, properties, std::move(callback));
@@ -611,16 +616,22 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
         }
     }
 
-    // Use main thread to call the tool
+    // Start the tool in the main task. Async tools complete later without blocking it.
     auto& app = Application::GetInstance();
     app.Schedule([this, id, tool, arguments = std::move(arguments),
                   response_sender = std::move(response_sender)]() {
-        auto result = tool->Call(arguments);
-        if (!result) {
-            ESP_LOGE(TAG, "tools/call: %s", result.error().c_str());
-            ReplyError(id, result.error(), response_sender);
-            return;
-        }
-        ReplyResult(id, *result, response_sender);
+        tool->CallAsync(arguments, [this, id, response_sender = std::move(response_sender)](
+                                       std::expected<std::string, std::string> result) mutable {
+            Application::GetInstance().Schedule(
+                [this, id, result = std::move(result),
+                 response_sender = std::move(response_sender)]() mutable {
+                    if (!result) {
+                        ESP_LOGE(TAG, "tools/call: %s", result.error().c_str());
+                        ReplyError(id, result.error(), response_sender);
+                        return;
+                    }
+                    ReplyResult(id, *result, response_sender);
+                });
+        });
     });
 }

@@ -57,6 +57,8 @@ class PropertyList;
 using ReturnValue = std::variant<bool, int, std::string, cJSON*, ImageContent*>;
 using ToolResult = std::expected<ReturnValue, std::string>;
 using ToolCallback = std::function<ToolResult(const PropertyList&)>;
+using ToolCompletion = std::function<void(ToolResult)>;
+using AsyncToolCallback = std::function<void(const PropertyList&, ToolCompletion)>;
 
 enum PropertyType { kPropertyTypeBoolean, kPropertyTypeInteger, kPropertyTypeString };
 
@@ -263,12 +265,20 @@ private:
     std::string description_;
     PropertyList properties_;
     ToolCallback callback_;
+    AsyncToolCallback async_callback_;
     bool user_only_ = false;
 
 public:
     McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
             ToolCallback callback)
         : name_(name), description_(description), properties_(properties), callback_(callback) {}
+
+    McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
+            AsyncToolCallback callback)
+        : name_(name),
+          description_(description),
+          properties_(properties),
+          async_callback_(std::move(callback)) {}
 
     void set_user_only(bool user_only) { user_only_ = user_only; }
     inline const std::string& name() const { return name_; }
@@ -346,8 +356,7 @@ public:
         return json_str != nullptr ? std::string(json_str.get()) : std::string();
     }
 
-    std::expected<std::string, std::string> Call(const PropertyList& properties) {
-        auto callback_result = callback_(properties);
+    static std::expected<std::string, std::string> SerializeResult(ToolResult callback_result) {
         if (!callback_result) {
             return std::unexpected(std::move(callback_result.error()));
         }
@@ -418,6 +427,22 @@ public:
         }
         return std::string(json_str.get());
     }
+
+    std::expected<std::string, std::string> Call(const PropertyList& properties) {
+        return SerializeResult(callback_(properties));
+    }
+
+    void CallAsync(const PropertyList& properties,
+                   std::function<void(std::expected<std::string, std::string>)> completion) {
+        if (async_callback_) {
+            async_callback_(properties,
+                            [completion = std::move(completion)](ToolResult result) mutable {
+                                completion(SerializeResult(std::move(result)));
+                            });
+            return;
+        }
+        completion(Call(properties));
+    }
 };
 
 class McpServer {
@@ -433,6 +458,8 @@ public:
     void AddTool(std::unique_ptr<McpTool> tool);
     void AddTool(const std::string& name, const std::string& description,
                  const PropertyList& properties, ToolCallback callback);
+    void AddAsyncTool(const std::string& name, const std::string& description,
+                      const PropertyList& properties, AsyncToolCallback callback);
     void AddUserOnlyTool(const std::string& name, const std::string& description,
                          const PropertyList& properties, ToolCallback callback);
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);

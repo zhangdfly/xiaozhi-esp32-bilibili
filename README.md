@@ -2,6 +2,10 @@
 
 (English | [中文](README_zh.md) | [日本語](README_ja.md))
 
+> 本仓库的 `product` 分支在官方固件上增加了 Bilibili 音频播放能力。
+> 功能说明、配置和构建方法见 [docs/bilibili-audio.md](docs/bilibili-audio.md)，
+> 上游同步规则见 [docs/upstream-sync.md](docs/upstream-sync.md)。
+
 ## Introduction
 
 👉 [Human: Give AI a camera vs AI: Instantly finds out the owner hasn't washed hair for three days【bilibili】](https://www.bilibili.com/video/BV1bpjgzKEhd/)

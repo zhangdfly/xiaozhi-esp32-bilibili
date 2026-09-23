@@ -6,6 +6,40 @@ config OTA_URL
     help
         The application will access this URL to check for new firmwares and server address.
 
+menu "Bilibili Audio Playback"
+
+config BILIBILI_AUDIO_ENABLED
+    bool "Enable Bilibili audio playback through an external Music MCP"
+    default n
+    help
+        Register self.bilibili.play and self.bilibili.stop, connect to the configured
+        Music MCP, and play the returned Ogg/Opus stream locally.
+
+config BILIBILI_MCP_ENDPOINT
+    string "Music MCP HTTPS endpoint"
+    depends on BILIBILI_AUDIO_ENABLED
+    default ""
+    help
+        Full Streamable HTTP endpoint, for example https://music.example.com/mcp.
+
+config BILIBILI_MEDIA_URL_PREFIX
+    string "Allowed media playback URL prefix"
+    depends on BILIBILI_AUDIO_ENABLED
+    default ""
+    help
+        Exact HTTPS prefix allowed for playback URLs, ending in a slash, for example
+        https://music.example.com/v1/play/. Redirected or other URLs are rejected.
+
+config BILIBILI_DEVICE_TOKEN
+    string "Per-device Music MCP bearer token"
+    depends on BILIBILI_AUDIO_ENABLED
+    default ""
+    help
+        Unique bearer token assigned to this device. Use a different token for every
+        device and keep sdkconfig out of source control.
+
+endmenu
+
 choice
     prompt "Flash Assets"
     default FLASH_DEFAULT_ASSETS if !USE_EMOTE_MESSAGE_STYLE

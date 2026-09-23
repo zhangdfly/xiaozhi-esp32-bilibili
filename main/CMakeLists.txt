@@ -43,6 +43,14 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
+if(CONFIG_BILIBILI_AUDIO_ENABLED)
+    list(APPEND SOURCES
+        "audio/media_player.cc"
+        "bilibili/external_mcp_client.cc"
+        "bilibili/playback_controller.cc"
+    )
+endif()
+
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
 
 # Add board common files

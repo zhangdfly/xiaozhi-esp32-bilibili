@@ -21,7 +21,14 @@
 
 #define TAG "Application"
 
-Application::Application() : notify_player_(audio_service_) {
+Application::Application()
+    : notify_player_(audio_service_)
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+      ,
+      bilibili_playback_(audio_service_, CONFIG_BILIBILI_MCP_ENDPOINT,
+                         CONFIG_BILIBILI_MEDIA_URL_PREFIX, CONFIG_BILIBILI_DEVICE_TOKEN)
+#endif
+{
     event_group_ = xEventGroupCreate();
 
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
@@ -49,6 +56,9 @@ Application::Application() : notify_player_(audio_service_) {
 
 Application::~Application() {
     notify_player_.Stop();
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    bilibili_playback_.Stop();
+#endif
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
@@ -93,6 +103,41 @@ void Application::Initialize() {
     };
     audio_service_.SetCallbacks(callbacks);
 
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    bilibili_playback_.SetReadyCallback([this](const BilibiliPlaybackReady& ready) {
+        Schedule([this, ready]() {
+            if (!bilibili_playback_.IsActive() ||
+                !bilibili_playback_.IsCurrentGeneration(ready.generation)) {
+                return;
+            }
+            auto& board = Board::GetInstance();
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            board.GetDisplay()->SetChatMessage("assistant", ready.title.c_str());
+            if (GetDeviceState() == kDeviceStateListening) {
+                SetDeviceState(kDeviceStateIdle);
+            }
+        });
+    });
+    bilibili_playback_.SetFinishedCallback([this](uint32_t generation, const std::string& error) {
+        Schedule([this, generation, error]() {
+            if (!bilibili_playback_.IsCurrentGeneration(generation)) {
+                return;
+            }
+            auto& board = Board::GetInstance();
+            if (!error.empty()) {
+                board.GetDisplay()->ShowNotification(error.c_str(), 5000);
+            }
+            if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle &&
+                (!protocol_ || !protocol_->IsAudioChannelOpened())) {
+                board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            }
+        });
+    });
+    if (!bilibili_playback_.Start()) {
+        ESP_LOGE(TAG, "Failed to start Bilibili playback controller");
+    }
+#endif
+
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
@@ -104,6 +149,9 @@ void Application::Initialize() {
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    RegisterBilibiliTools();
+#endif
     mcp_server.AddUserOnlyTools();
 
     // Set network event callback for UI updates and network state handling
@@ -191,6 +239,9 @@ void Application::Run() {
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+            StopBilibiliPlayback();
+#endif
             SetDeviceState(kDeviceStateIdle);
             Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
                   Lang::Sounds::OGG_EXCLAMATION);
@@ -215,6 +266,9 @@ void Application::Run() {
         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+                bilibili_playback_.OnAudioOutputDrained();
+#endif
             }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
@@ -319,6 +373,9 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateNotifying) {
         StopNotification();
     }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    StopBilibiliPlayback();
+#endif
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
@@ -568,7 +625,13 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+        if (!bilibili_playback_.IsActive()) {
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
+#else
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+#endif
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -624,11 +687,24 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+                    bilibili_playback_.OnServerTtsStarted();
+#endif
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+                        if (bilibili_playback_.IsActive()) {
+                            bilibili_playback_.OnServerTtsStopped();
+                            SetDeviceState(kDeviceStateIdle);
+                            if (audio_service_.IsPlaybackIdle()) {
+                                bilibili_playback_.OnAudioOutputDrained();
+                            }
+                            return;
+                        }
+#endif
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
@@ -708,10 +784,9 @@ void Application::InitializeProtocol() {
             if (cJSON_IsObject(payload)) {
                 CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
                 if (payload_json) {
-                    Schedule(
-                        [this, display, payload_str = std::string(payload_json.get())]() {
-                            display->SetChatMessage("system", payload_str.c_str());
-                        });
+                    Schedule([this, display, payload_str = std::string(payload_json.get())]() {
+                        display->SetChatMessage("system", payload_str.c_str());
+                    });
                 }
             } else {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
@@ -780,6 +855,13 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        StopBilibiliPlayback();
+        state = GetDeviceState();
+    }
+#endif
+
     if (state == kDeviceStateNotifying) {
         StopNotification();
         state = kDeviceStateIdle;
@@ -844,6 +926,13 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
 
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        StopBilibiliPlayback();
+        state = GetDeviceState();
+    }
+#endif
+
     if (state == kDeviceStateNotifying) {
         StopNotification();
         state = kDeviceStateIdle;
@@ -880,6 +969,13 @@ void Application::HandleStartListeningEvent() {
 void Application::HandleStopListeningEvent() {
     auto state = GetDeviceState();
 
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        StopBilibiliPlayback();
+        return;
+    }
+#endif
+
     if (state == kDeviceStateNotifying) {
         StopNotification();
     } else if (state == kDeviceStateAudioTesting) {
@@ -902,6 +998,13 @@ void Application::HandleWakeWordDetectedEvent() {
     auto state = GetDeviceState();
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        StopBilibiliPlayback();
+        state = GetDeviceState();
+    }
+#endif
 
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
@@ -1098,7 +1201,92 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+void Application::RegisterBilibiliTools() {
+    auto& mcp_server = McpServer::GetInstance();
+
+    Property query("query", kPropertyTypeString);
+    query.SetMaxLength(800);
+    PropertyList play_properties;
+    play_properties.AddProperty(query);
+    play_properties.AddProperty(Property("page", kPropertyTypeInteger, 1, 1, 100));
+
+    mcp_server.AddAsyncTool(
+        "self.bilibili.play",
+        "Play the audio track of Bilibili content. Call only when the user explicitly asks to "
+        "play Bilibili content. The query may be search text, a BV identifier, or a Bilibili "
+        "URL.",
+        play_properties, [this](const PropertyList& properties, ToolCompletion completion) {
+            auto state = GetDeviceState();
+            if (state != kDeviceStateIdle && state != kDeviceStateListening &&
+                state != kDeviceStateSpeaking) {
+                completion(ToolResult(
+                    std::unexpected("Device is busy and cannot start Bilibili playback")));
+                return;
+            }
+
+            auto request_completion =
+                [completion](std::expected<BilibiliPlaybackReady, std::string> result) mutable {
+                    if (!result) {
+                        completion(ToolResult(std::unexpected(std::move(result.error()))));
+                        return;
+                    }
+                    cJSON* response = cJSON_CreateObject();
+                    if (response == nullptr) {
+                        completion(ToolResult(
+                            std::unexpected("Failed to allocate Bilibili playback result")));
+                        return;
+                    }
+                    cJSON_AddStringToObject(response, "status", "buffered");
+                    cJSON_AddStringToObject(response, "title", result->title.c_str());
+                    cJSON_AddStringToObject(response, "media_id", result->media_id.c_str());
+                    completion(ToolResult(ReturnValue(response)));
+                };
+
+            auto started = bilibili_playback_.RequestPlayback(
+                properties["query"].value<std::string>(), properties["page"].value<int>(),
+                state == kDeviceStateSpeaking, std::move(request_completion));
+            if (!started) {
+                completion(ToolResult(std::unexpected(std::move(started.error()))));
+                if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle &&
+                    (!protocol_ || !protocol_->IsAudioChannelOpened())) {
+                    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+                }
+                return;
+            }
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        });
+
+    mcp_server.AddTool("self.bilibili.stop", "Stop the current Bilibili audio playback.",
+                       PropertyList(), [this](const PropertyList&) -> ToolResult {
+                           bool had_active_playback = StopBilibiliPlayback();
+                           cJSON* response = cJSON_CreateObject();
+                           if (response == nullptr) {
+                               return std::unexpected("Failed to allocate Bilibili stop result");
+                           }
+                           cJSON_AddStringToObject(response, "status", "stopped");
+                           cJSON_AddBoolToObject(response, "had_active_playback",
+                                                 had_active_playback);
+                           return ReturnValue(response);
+                       });
+}
+
+bool Application::StopBilibiliPlayback() {
+    bool had_active_playback = bilibili_playback_.Stop();
+    if (had_active_playback && GetDeviceState() == kDeviceStateIdle &&
+        (!protocol_ || !protocol_->IsAudioChannelOpened())) {
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    }
+    return had_active_playback;
+}
+#endif
+
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        StopBilibiliPlayback();
+    }
+#endif
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
         return;
@@ -1194,6 +1382,9 @@ void Application::Reboot() {
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    StopBilibiliPlayback();
+#endif
     // Disconnect the audio channel
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         protocol_->CloseAudioChannel();
@@ -1215,6 +1406,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    StopBilibiliPlayback();
+#endif
 
     // Close audio channel if it's open
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -1276,6 +1470,9 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         // callbacks), so schedule the invocation instead of running it here
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateIdle) {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+                StopBilibiliPlayback();
+#endif
                 BeginWakeWordInvoke(wake_word);
             }
         });
@@ -1287,9 +1484,17 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
             }
         });
     } else if (state == kDeviceStateSpeaking) {
-        Schedule([this]() { AbortSpeaking(kAbortReasonNone); });
+        Schedule([this]() {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+            StopBilibiliPlayback();
+#endif
+            AbortSpeaking(kAbortReasonNone);
+        });
     } else if (state == kDeviceStateListening) {
         Schedule([this]() {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+            StopBilibiliPlayback();
+#endif
             if (protocol_) {
                 protocol_->CloseAudioChannel();
             }
@@ -1301,6 +1506,12 @@ bool Application::CanEnterSleepMode() {
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }
+
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (bilibili_playback_.IsActive()) {
+        return false;
+    }
+#endif
 
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         return false;
@@ -1364,6 +1575,9 @@ void Application::ResetProtocol() {
         if (GetDeviceState() == kDeviceStateNotifying) {
             StopNotification();
         }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+        StopBilibiliPlayback();
+#endif
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
