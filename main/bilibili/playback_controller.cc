@@ -11,7 +11,7 @@ namespace {
 constexpr uint32_t kWorkerStackSize = 8192;
 constexpr UBaseType_t kWorkerPriority = 2;
 constexpr int64_t kPreparationTimeoutUs = 25LL * 1000 * 1000;
-constexpr int64_t kServerTtsGraceUs = 1500LL * 1000;
+constexpr int64_t kServerTtsGraceUs = 4000LL * 1000;
 const char* TAG = "BilibiliPlayback";
 
 std::string TrimAsciiWhitespace(std::string value) {
@@ -262,23 +262,25 @@ bool BilibiliPlaybackController::Stop() {
     return had_active;
 }
 
-void BilibiliPlaybackController::OnServerTtsStarted() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ == State::Idle) {
-            return;
-        }
-        CancelOutputTimerLocked();
-        server_tts_seen_ = true;
-        server_tts_active_ = true;
-        waiting_for_server_audio_drain_ = false;
-        server_audio_drained_ = false;
-        if (state_ == State::Playing) {
-            state_ = State::Ready;
-        }
-        media_player_.SetOutputEnabled(generation_.load(), false);
+bool BilibiliPlaybackController::OnServerTtsStarted() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ == State::Idle) {
+        return false;
+    }
+    CancelOutputTimerLocked();
+    const bool should_reset_decoder = (state_ == State::Playing) || !server_tts_active_;
+    server_tts_seen_ = true;
+    server_tts_active_ = true;
+    waiting_for_server_audio_drain_ = false;
+    server_audio_drained_ = false;
+    if (state_ == State::Playing) {
+        state_ = State::Ready;
+    }
+    media_player_.SetOutputEnabled(generation_.load(), false);
+    if (should_reset_decoder) {
         audio_service_.ResetDecoder();
     }
+    return should_reset_decoder;
 }
 
 void BilibiliPlaybackController::OnServerTtsStopped() {

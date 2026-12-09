@@ -17,11 +17,11 @@
 namespace {
 constexpr int kHttpTimeoutMs = 10000;
 constexpr size_t kHttpReadBufferSize = 1024;
-constexpr size_t kBufferedPacketCapacity = 40;
-constexpr size_t kReadHighWatermark = 32;
+constexpr size_t kBufferedPacketCapacity = 128;
+constexpr size_t kReadHighWatermark = 64;
 constexpr size_t kReadyPacketCount = 8;
-constexpr uint32_t kMediaTaskStackSize = 7168;
-constexpr UBaseType_t kMediaTaskPriority = 2;
+constexpr uint32_t kMediaTaskStackSize = 10240;
+constexpr UBaseType_t kMediaTaskPriority = 1;
 
 bool IsHttpsUrl(const std::string& url) { return url.compare(0, 8, "https://") == 0; }
 
@@ -40,6 +40,7 @@ struct MediaPlayer::Session {
     BufferedCallback buffered_callback;
     FinishedCallback finished_callback;
     uint32_t playback_id = 0;
+    uint32_t audio_generation = 0;
     uint32_t media_position_ms = 0;
     bool active = true;
     bool cancelled = false;
@@ -117,6 +118,9 @@ void MediaPlayer::SetOutputEnabled(uint32_t playback_id, bool enabled) {
     std::lock_guard<std::mutex> lock(session->mutex);
     if (!session->active || session->playback_id != playback_id) {
         return;
+    }
+    if (enabled) {
+        session->audio_generation = audio_service_.GetPlaybackGeneration();
     }
     session->output_enabled = enabled;
     session->condition.notify_all();
@@ -210,8 +214,8 @@ void MediaPlayer::WorkerTask(const std::shared_ptr<Session>& session) {
         return;
     }
 
-    OggDemuxer demuxer;
-    demuxer.OnPacket(
+    auto demuxer = std::make_unique<OggDemuxer>();
+    demuxer->OnPacket(
         [session](const uint8_t* data, int sample_rate, int frame_duration_ms, size_t size) {
             std::lock_guard<std::mutex> lock(session->mutex);
             if (!session->active || session->cancelled || session->packet_error) {
@@ -236,21 +240,32 @@ void MediaPlayer::WorkerTask(const std::shared_ptr<Session>& session) {
             session->audio_packet_received = true;
         });
 
-    std::array<char, kHttpReadBufferSize> buffer;
+    auto buffer = std::make_unique<std::array<char, kHttpReadBufferSize>>();
     bool stream_complete = false;
     std::string stream_error;
     while (true) {
         if (!DrainBufferedPackets(session) || !WaitForReadCapacity(session)) {
             break;
         }
+        bool needs_drain = false;
+        {
+            std::lock_guard<std::mutex> lock(session->mutex);
+            if (!session->active || session->cancelled) {
+                break;
+            }
+            needs_drain = session->output_enabled && !session->packets.empty();
+        }
+        if (needs_drain) {
+            continue;
+        }
 
-        auto read = http->Read(buffer.data(), buffer.size());
+        auto read = http->Read(buffer->data(), buffer->size());
         if (!read) {
             stream_error = "Failed to read media stream: " + read.error().ToString();
             break;
         }
         if (*read == 0) {
-            stream_complete = demuxer.Finish();
+            stream_complete = demuxer->Finish();
             if (!stream_complete) {
                 stream_error = "Media Ogg stream ended before a complete audio stream";
             }
@@ -260,8 +275,8 @@ void MediaPlayer::WorkerTask(const std::shared_ptr<Session>& session) {
             stream_error = "Media gateway returned a negative HTTP read length";
             break;
         }
-        demuxer.Process(reinterpret_cast<const uint8_t*>(buffer.data()), *read);
-        if (demuxer.HasError()) {
+        demuxer->Process(reinterpret_cast<const uint8_t*>(buffer->data()), *read);
+        if (demuxer->HasError()) {
             stream_error = "Media gateway returned an invalid Ogg/Opus stream";
             break;
         }
@@ -369,6 +384,7 @@ void MediaPlayer::NotifyBuffered(const std::shared_ptr<Session>& session) {
 bool MediaPlayer::DrainBufferedPackets(const std::shared_ptr<Session>& session) {
     while (true) {
         std::unique_ptr<AudioStreamPacket> packet;
+        uint32_t audio_generation = 0;
         {
             std::lock_guard<std::mutex> lock(session->mutex);
             if (!session->active || session->cancelled) {
@@ -379,19 +395,22 @@ bool MediaPlayer::DrainBufferedPackets(const std::shared_ptr<Session>& session) 
             }
             packet = std::move(session->packets.front());
             session->packets.pop_front();
+            audio_generation = session->audio_generation;
             session->condition.notify_all();
         }
 
-        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true)) {
+        if (!audio_service_.PushPacketToDecodeQueue(std::move(packet), true, audio_generation)) {
             bool output_still_enabled = false;
+            uint32_t current_audio_generation = 0;
             {
                 std::lock_guard<std::mutex> lock(session->mutex);
                 if (!session->active || session->cancelled) {
                     return false;
                 }
                 output_still_enabled = session->output_enabled;
+                current_audio_generation = session->audio_generation;
             }
-            if (!output_still_enabled) {
+            if (!output_still_enabled || current_audio_generation != audio_generation) {
                 continue;
             }
             CompleteSession(session, "Audio decoder stopped accepting media packets");
@@ -403,7 +422,7 @@ bool MediaPlayer::DrainBufferedPackets(const std::shared_ptr<Session>& session) 
 bool MediaPlayer::WaitForReadCapacity(const std::shared_ptr<Session>& session) {
     std::unique_lock<std::mutex> lock(session->mutex);
     while (session->active && !session->cancelled && !session->output_enabled &&
-           session->packets.size() >= kReadHighWatermark) {
+           (session->buffered_notified || session->packets.size() >= kReadHighWatermark)) {
         session->condition.wait_for(lock, std::chrono::milliseconds(250));
     }
     return session->active && !session->cancelled;

@@ -687,9 +687,16 @@ void Application::InitializeProtocol() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
+                    const bool entering_speaking =
+                        GetDeviceState() != kDeviceStateSpeaking &&
+                        state_machine_.CanTransitionTo(kDeviceStateSpeaking);
+                    bool decoder_reset = false;
 #if CONFIG_BILIBILI_AUDIO_ENABLED
-                    bilibili_playback_.OnServerTtsStarted();
+                    decoder_reset = bilibili_playback_.OnServerTtsStarted();
 #endif
+                    if (entering_speaking && !decoder_reset) {
+                        audio_service_.ResetDecoder();
+                    }
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -1154,7 +1161,6 @@ void Application::HandleStateChangedEvent() {
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
-            audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);

@@ -42,7 +42,7 @@ public:
                                                      RequestCompletion completion);
     bool Stop();
 
-    void OnServerTtsStarted();
+    bool OnServerTtsStarted();
     void OnServerTtsStopped();
     void OnAudioOutputDrained();
 
