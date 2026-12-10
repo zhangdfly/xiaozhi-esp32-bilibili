@@ -4,7 +4,10 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <string>
+
+class Http;
 
 struct BilibiliAudioDescriptor {
     std::string media_id;
@@ -23,7 +26,13 @@ public:
     ExternalMcpClient(std::string endpoint, std::string media_url_prefix, std::string bearer_token);
 
     bool IsConfigured() const { return configuration_error_.empty(); }
+    bool HasVerifiedSession() const {
+        return !session_id_.empty() && initialized_notification_sent_ && resolve_tool_verified_;
+    }
     const std::string& bearer_token() const { return bearer_token_; }
+
+    std::expected<void, std::string> PrewarmSession(const CancellationCheck& is_cancelled);
+    void ResetSession();
 
     std::expected<BilibiliAudioDescriptor, std::string> ResolveBilibiliAudio(
         const std::string& query, int page, const CancellationCheck& is_cancelled);
@@ -40,16 +49,19 @@ private:
     std::string bearer_token_;
     std::string configuration_error_;
     std::string session_id_;
+    bool initialized_notification_sent_ = false;
+    bool resolve_tool_verified_ = false;
     uint32_t next_request_id_ = 1;
 
     uint32_t NextRequestId();
-    std::expected<void, std::string> EnsureSession(int64_t deadline_us,
+    std::expected<void, std::string> EnsureSession(std::unique_ptr<Http>& http, int64_t deadline_us,
                                                    const CancellationCheck& is_cancelled);
-    std::expected<HttpResponse, std::string> PostJson(std::string body, bool include_session,
+    std::expected<HttpResponse, std::string> PostJson(std::unique_ptr<Http>& http,
+                                                      const std::string& body, bool include_session,
                                                       int64_t deadline_us,
                                                       const CancellationCheck& is_cancelled);
     std::expected<BilibiliAudioDescriptor, std::string> CallResolveTool(
-        const std::string& query, int page, int64_t deadline_us,
+        std::unique_ptr<Http>& http, const std::string& query, int page, int64_t deadline_us,
         const CancellationCheck& is_cancelled);
     bool IsAllowedPlaybackUrl(const std::string& url) const;
 };

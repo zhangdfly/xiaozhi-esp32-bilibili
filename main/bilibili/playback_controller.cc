@@ -10,8 +10,8 @@
 namespace {
 constexpr uint32_t kWorkerStackSize = 8192;
 constexpr UBaseType_t kWorkerPriority = 2;
-constexpr int64_t kPreparationTimeoutUs = 25LL * 1000 * 1000;
-constexpr int64_t kServerTtsGraceUs = 1500LL * 1000;
+constexpr int64_t kPreparationTimeoutUs = 26LL * 1000 * 1000;
+constexpr int64_t kServerTtsGraceUs = 4000LL * 1000;
 const char* TAG = "BilibiliPlayback";
 
 std::string TrimAsciiWhitespace(std::string value) {
@@ -106,6 +106,7 @@ BilibiliPlaybackController::BilibiliPlaybackController(AudioService& audio_servi
       media_player_(audio_service) {}
 
 BilibiliPlaybackController::~BilibiliPlaybackController() {
+    prewarm_cancelled_.store(true);
     worker_stopped_.store(true);
     condition_.notify_all();
     media_player_.Stop();
@@ -160,6 +161,22 @@ bool BilibiliPlaybackController::Start() {
     return true;
 }
 
+void BilibiliPlaybackController::PrewarmSession() {
+    if (!mcp_client_.IsConfigured()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!worker_started_ || worker_stopped_.load() || state_ != State::Idle ||
+            pending_request_ != nullptr || current_request_ != nullptr) {
+            return;
+        }
+        prewarm_cancelled_.store(false);
+        prewarm_requested_ = true;
+    }
+    condition_.notify_all();
+}
+
 std::expected<void, std::string> BilibiliPlaybackController::RequestPlayback(
     std::string query, int page, bool server_audio_active, RequestCompletion completion) {
     query = TrimAsciiWhitespace(std::move(query));
@@ -187,16 +204,21 @@ std::expected<void, std::string> BilibiliPlaybackController::RequestPlayback(
         if (!worker_started_ || worker_stopped_.load()) {
             return std::unexpected("Bilibili playback worker is unavailable");
         }
+        const bool should_reset_decoder = !server_audio_active || state_ == State::Playing;
+        prewarm_requested_ = false;
         CancelOutputTimerLocked();
         CancelRequestTimerLocked();
         previous_pending = std::move(pending_request_);
         previous_current = std::move(current_request_);
         media_player_.Stop();
-        audio_service_.ResetDecoder();
+        if (should_reset_decoder) {
+            audio_service_.ResetDecoder();
+        }
         pending_request_ = request;
         current_request_ = request;
         current_descriptor_.reset();
         state_ = State::Resolving;
+        media_started_ = false;
         server_tts_seen_ = server_audio_active;
         server_tts_active_ = server_audio_active;
         waiting_for_server_audio_drain_ = false;
@@ -206,6 +228,7 @@ std::expected<void, std::string> BilibiliPlaybackController::RequestPlayback(
             pending_request_.reset();
             current_request_.reset();
             state_ = State::Idle;
+            media_started_ = false;
             server_tts_seen_ = false;
             server_tts_active_ = false;
             server_audio_drained_ = false;
@@ -233,6 +256,8 @@ bool BilibiliPlaybackController::Stop() {
     bool had_active = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        prewarm_requested_ = false;
+        prewarm_cancelled_.store(true);
         had_active = state_ != State::Idle || pending_request_ != nullptr ||
                      current_request_ != nullptr || media_player_.IsActive();
         CancelOutputTimerLocked();
@@ -241,6 +266,7 @@ bool BilibiliPlaybackController::Stop() {
         current = std::move(current_request_);
         current_descriptor_.reset();
         state_ = State::Idle;
+        media_started_ = false;
         server_tts_seen_ = false;
         server_tts_active_ = false;
         waiting_for_server_audio_drain_ = false;
@@ -262,59 +288,76 @@ bool BilibiliPlaybackController::Stop() {
     return had_active;
 }
 
-void BilibiliPlaybackController::OnServerTtsStarted() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ == State::Idle) {
-            return;
-        }
-        CancelOutputTimerLocked();
-        server_tts_seen_ = true;
-        server_tts_active_ = true;
-        waiting_for_server_audio_drain_ = false;
-        server_audio_drained_ = false;
-        if (state_ == State::Playing) {
-            state_ = State::Ready;
-        }
+bool BilibiliPlaybackController::OnServerTtsStarted() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ == State::Idle) {
+        return false;
+    }
+    CancelOutputTimerLocked();
+    const bool should_reset_decoder = (state_ == State::Playing) || !server_tts_active_;
+    server_tts_seen_ = true;
+    server_tts_active_ = true;
+    waiting_for_server_audio_drain_ = false;
+    server_audio_drained_ = false;
+    if (state_ == State::Playing) {
+        state_ = State::Ready;
+    }
+    if (media_started_) {
         media_player_.SetOutputEnabled(generation_.load(), false);
+    }
+    if (should_reset_decoder) {
         audio_service_.ResetDecoder();
     }
+    return should_reset_decoder;
 }
 
 void BilibiliPlaybackController::OnServerTtsStopped() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (state_ == State::Idle) {
-            return;
-        }
-        CancelOutputTimerLocked();
-        server_tts_seen_ = true;
-        server_tts_active_ = false;
-        waiting_for_server_audio_drain_ = true;
-        server_audio_drained_ = false;
-        if (state_ == State::Playing) {
-            state_ = State::Ready;
-        }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ == State::Idle) {
+        return;
+    }
+    CancelOutputTimerLocked();
+    server_tts_seen_ = true;
+    server_tts_active_ = false;
+    waiting_for_server_audio_drain_ = true;
+    server_audio_drained_ = false;
+    if (state_ == State::Playing) {
+        state_ = State::Ready;
+    }
+    if (media_started_) {
         media_player_.SetOutputEnabled(generation_.load(), false);
     }
 }
 
 void BilibiliPlaybackController::OnAudioOutputDrained() {
     uint32_t generation = 0;
-    bool resume = false;
+    bool start_media = false;
+    bool resume_media = false;
+    std::string playback_url;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ != State::Idle && waiting_for_server_audio_drain_) {
             waiting_for_server_audio_drain_ = false;
             server_audio_drained_ = true;
             if (state_ == State::Ready) {
-                state_ = State::Playing;
                 generation = generation_.load();
-                resume = true;
+                if (media_started_) {
+                    state_ = State::Playing;
+                    resume_media = true;
+                } else if (current_descriptor_ != std::nullopt) {
+                    state_ = State::Playing;
+                    media_started_ = true;
+                    playback_url = current_descriptor_->playback_url;
+                    start_media = true;
+                }
             }
         }
     }
-    if (resume) {
+    if (start_media) {
+        StartMediaPlayback(generation, std::move(playback_url));
+        return;
+    }
+    if (resume_media) {
         media_player_.SetOutputEnabled(generation, true);
     }
     media_player_.OnAudioOutputDrained();
@@ -356,14 +399,33 @@ void BilibiliPlaybackController::RequestTimerEntry(void* arg) {
 void BilibiliPlaybackController::WorkerTask() {
     while (!worker_stopped_.load()) {
         std::shared_ptr<Request> request;
+        bool run_prewarm = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait(
-                lock, [this]() { return worker_stopped_.load() || pending_request_ != nullptr; });
+            condition_.wait(lock, [this]() {
+                return worker_stopped_.load() || pending_request_ != nullptr || prewarm_requested_;
+            });
             if (worker_stopped_.load()) {
                 break;
             }
-            request = std::move(pending_request_);
+            if (pending_request_ != nullptr) {
+                prewarm_requested_ = false;
+                request = std::move(pending_request_);
+            } else if (prewarm_requested_) {
+                prewarm_requested_ = false;
+                run_prewarm = true;
+            }
+        }
+
+        if (run_prewarm) {
+            auto prewarmed = mcp_client_.PrewarmSession(
+                [this]() { return worker_stopped_.load() || prewarm_cancelled_.load(); });
+            if (!prewarmed) {
+                ESP_LOGW(TAG, "Music MCP session prewarm failed: %s", prewarmed.error().c_str());
+            } else {
+                ESP_LOGI(TAG, "Music MCP session ready");
+            }
+            continue;
         }
 
         auto descriptor = mcp_client_.ResolveBilibiliAudio(
@@ -378,7 +440,7 @@ void BilibiliPlaybackController::WorkerTask() {
             request->Complete(std::unexpected("Playback request was cancelled"));
             continue;
         }
-        BeginBuffering(request, std::move(*descriptor));
+        HandleResolved(request, std::move(*descriptor));
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -386,74 +448,85 @@ void BilibiliPlaybackController::WorkerTask() {
     }
 }
 
-void BilibiliPlaybackController::BeginBuffering(const std::shared_ptr<Request>& request,
+void BilibiliPlaybackController::HandleResolved(const std::shared_ptr<Request>& request,
                                                 BilibiliAudioDescriptor descriptor) {
+    ReadyCallback ready_callback;
+    BilibiliPlaybackReady ready;
     bool cancelled = false;
+    bool start_media = false;
+    std::string playback_url;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (generation_.load() != request->generation || current_request_ != request) {
             cancelled = true;
         } else {
-            state_ = State::Buffering;
-            current_descriptor_ = descriptor;
+            CancelRequestTimerLocked();
+            state_ = State::Ready;
+            media_started_ = false;
+            current_descriptor_ = std::move(descriptor);
+            ready.generation = request->generation;
+            ready.media_id = current_descriptor_->media_id;
+            ready.title = current_descriptor_->title;
+            ready_callback = ready_callback_;
+
+            if (server_tts_active_ || waiting_for_server_audio_drain_) {
+                start_media = false;
+            } else if (server_tts_seen_ && server_audio_drained_) {
+                state_ = State::Playing;
+                media_started_ = true;
+                playback_url = current_descriptor_->playback_url;
+                start_media = true;
+            } else if (!ArmOutputTimerLocked(request->generation)) {
+                state_ = State::Playing;
+                media_started_ = true;
+                playback_url = current_descriptor_->playback_url;
+                start_media = true;
+            }
         }
     }
     if (cancelled) {
         request->Complete(std::unexpected("Playback request was cancelled"));
         return;
     }
-
-    bool prepared = media_player_.Prepare(
-        descriptor.playback_url, mcp_client_.bearer_token(), request->generation,
-        [this](uint32_t generation) { HandleBuffered(generation); },
-        [this](uint32_t generation, const std::string& error) {
-            HandleMediaFinished(generation, error);
-        });
-    if (prepared && generation_.load() != request->generation) {
-        media_player_.Stop();
-        request->Complete(std::unexpected("Playback request was cancelled"));
-        return;
-    }
-    if (!prepared) {
-        FailRequest(request, "Failed to start media prebuffer");
-    }
-}
-
-void BilibiliPlaybackController::HandleBuffered(uint32_t generation) {
-    std::shared_ptr<Request> request;
-    ReadyCallback ready_callback;
-    BilibiliPlaybackReady ready;
-    bool start_output = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (generation_.load() != generation || state_ != State::Buffering ||
-            current_request_ == nullptr || current_descriptor_ == std::nullopt) {
-            return;
-        }
-        CancelRequestTimerLocked();
-        state_ = State::Ready;
-        request = current_request_;
-        ready.generation = generation;
-        ready.media_id = current_descriptor_->media_id;
-        ready.title = current_descriptor_->title;
-        ready_callback = ready_callback_;
-
-        if (server_tts_active_ || waiting_for_server_audio_drain_) {
-            start_output = false;
-        } else if (server_tts_seen_ && server_audio_drained_) {
-            state_ = State::Playing;
-            start_output = true;
-        } else {
-            ArmOutputTimerLocked(generation);
-        }
-    }
-    if (start_output) {
-        media_player_.SetOutputEnabled(generation, true);
-    }
     if (ready_callback) {
         ready_callback(ready);
     }
     request->Complete(ready);
+    if (start_media) {
+        StartMediaPlayback(ready.generation, std::move(playback_url));
+    }
+}
+
+void BilibiliPlaybackController::StartMediaPlayback(uint32_t generation, std::string playback_url) {
+    if (generation_.load() != generation) {
+        return;
+    }
+    bool prepared = media_player_.Prepare(
+        std::move(playback_url), mcp_client_.bearer_token(), generation, [](uint32_t) {},
+        [this](uint32_t finished_generation, const std::string& error) {
+            HandleMediaFinished(finished_generation, error);
+        });
+    if (!prepared) {
+        HandleMediaFinished(generation, "Failed to start media playback");
+        return;
+    }
+    bool should_enable = false;
+    bool stale = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (generation_.load() != generation || state_ == State::Idle) {
+            stale = true;
+        } else {
+            should_enable = (state_ == State::Playing);
+        }
+    }
+    if (stale) {
+        media_player_.Stop();
+        return;
+    }
+    if (should_enable) {
+        media_player_.SetOutputEnabled(generation, true);
+    }
 }
 
 void BilibiliPlaybackController::HandleMediaFinished(uint32_t generation, std::string error) {
@@ -465,9 +538,11 @@ void BilibiliPlaybackController::HandleMediaFinished(uint32_t generation, std::s
         if (generation_.load() != generation || state_ == State::Idle) {
             return;
         }
+        const bool should_reset_decoder = !error.empty() && (!server_tts_active_ || media_started_);
         CancelOutputTimerLocked();
         CancelRequestTimerLocked();
         state_ = State::Idle;
+        media_started_ = false;
         request = std::move(current_request_);
         pending_request_.reset();
         current_descriptor_.reset();
@@ -477,7 +552,7 @@ void BilibiliPlaybackController::HandleMediaFinished(uint32_t generation, std::s
         server_audio_drained_ = false;
         finished_callback = finished_callback_;
         event_generation = generation_.load();
-        if (!error.empty()) {
+        if (should_reset_decoder) {
             audio_service_.ResetDecoder();
         }
     }
@@ -501,9 +576,11 @@ void BilibiliPlaybackController::FailRequest(const std::shared_ptr<Request>& req
         if (generation_.load() != request->generation || current_request_ != request) {
             cancelled = true;
         } else {
+            const bool should_reset_decoder = !server_tts_active_ || media_started_;
             CancelOutputTimerLocked();
             CancelRequestTimerLocked();
             state_ = State::Idle;
+            media_started_ = false;
             current_request_.reset();
             current_descriptor_.reset();
             server_tts_seen_ = false;
@@ -512,7 +589,9 @@ void BilibiliPlaybackController::FailRequest(const std::shared_ptr<Request>& req
             server_audio_drained_ = false;
             finished_callback = finished_callback_;
             media_player_.Stop();
-            audio_service_.ResetDecoder();
+            if (should_reset_decoder) {
+                audio_service_.ResetDecoder();
+            }
         }
     }
     if (cancelled) {
@@ -533,19 +612,14 @@ uint32_t BilibiliPlaybackController::AdvanceGeneration() {
     return generation;
 }
 
-void BilibiliPlaybackController::ArmOutputTimerLocked(uint32_t generation) {
+bool BilibiliPlaybackController::ArmOutputTimerLocked(uint32_t generation) {
     if (output_timer_ == nullptr) {
-        state_ = State::Playing;
-        media_player_.SetOutputEnabled(generation, true);
-        return;
+        return false;
     }
     esp_timer_stop(output_timer_);
     output_timer_generation_ = generation;
     output_timer_armed_ = esp_timer_start_once(output_timer_, kServerTtsGraceUs) == ESP_OK;
-    if (!output_timer_armed_) {
-        state_ = State::Playing;
-        media_player_.SetOutputEnabled(generation, true);
-    }
+    return output_timer_armed_;
 }
 
 void BilibiliPlaybackController::CancelOutputTimerLocked() {
@@ -584,25 +658,28 @@ void BilibiliPlaybackController::HandleRequestTimeout() {
         }
         request_timer_armed_ = false;
         const uint32_t timed_out_generation = request_timer_generation_;
-        if (generation_.load() != timed_out_generation ||
-            (state_ != State::Resolving && state_ != State::Buffering) ||
+        if (generation_.load() != timed_out_generation || state_ != State::Resolving ||
             current_request_ == nullptr) {
             return;
         }
 
+        const bool should_reset_decoder = !server_tts_active_ || media_started_;
         event_generation = AdvanceGeneration();
         CancelOutputTimerLocked();
         pending_request_.reset();
         request = std::move(current_request_);
         current_descriptor_.reset();
         state_ = State::Idle;
+        media_started_ = false;
         server_tts_seen_ = false;
         server_tts_active_ = false;
         waiting_for_server_audio_drain_ = false;
         server_audio_drained_ = false;
         finished_callback = finished_callback_;
         media_player_.Stop();
-        audio_service_.ResetDecoder();
+        if (should_reset_decoder) {
+            audio_service_.ResetDecoder();
+        }
     }
     request->Complete(std::unexpected(kTimeoutError));
     if (finished_callback) {
@@ -613,6 +690,9 @@ void BilibiliPlaybackController::HandleRequestTimeout() {
 
 void BilibiliPlaybackController::ResumeAfterOutputDelay() {
     uint32_t generation = 0;
+    bool start_media = false;
+    bool resume_media = false;
+    std::string playback_url;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!output_timer_armed_) {
@@ -624,7 +704,19 @@ void BilibiliPlaybackController::ResumeAfterOutputDelay() {
             server_tts_active_ || waiting_for_server_audio_drain_) {
             return;
         }
-        state_ = State::Playing;
+        if (media_started_) {
+            state_ = State::Playing;
+            resume_media = true;
+        } else if (current_descriptor_ != std::nullopt) {
+            state_ = State::Playing;
+            media_started_ = true;
+            playback_url = current_descriptor_->playback_url;
+            start_media = true;
+        }
     }
-    media_player_.SetOutputEnabled(generation, true);
+    if (start_media) {
+        StartMediaPlayback(generation, std::move(playback_url));
+    } else if (resume_media) {
+        media_player_.SetOutputEnabled(generation, true);
+    }
 }

@@ -18,8 +18,9 @@ namespace {
 constexpr char kProtocolVersion[] = "2025-06-18";
 constexpr char kResolveToolName[] = "resolve_bilibili_audio";
 constexpr char kOutputProfile[] = "xiaozhi_ogg_opus_mono";
-constexpr int64_t kResolveDeadlineUs = 15LL * 1000 * 1000;
-constexpr int kMaximumHttpTimeoutMs = 10000;
+constexpr int64_t kResolveDeadlineUs = 20LL * 1000 * 1000;
+constexpr int64_t kPrewarmDeadlineUs = 15LL * 1000 * 1000;
+constexpr int kMaximumHttpTimeoutMs = 15000;
 constexpr size_t kMaximumResponseBytes = 16 * 1024;
 constexpr size_t kMaximumSessionIdBytes = 256;
 constexpr size_t kMaximumPlaybackUrlBytes = 1024;
@@ -27,8 +28,38 @@ constexpr size_t kMaximumTitleBytes = 512;
 constexpr size_t kMaximumMediaIdBytes = 256;
 constexpr size_t kMaximumErrorMessageBytes = 512;
 
+class ScopedHttpCloser {
+public:
+    explicit ScopedHttpCloser(std::unique_ptr<Http>& http) : http_(http) {}
+    ~ScopedHttpCloser() {
+        if (http_ != nullptr) {
+            http_->Close();
+            http_.reset();
+        }
+    }
+
+private:
+    std::unique_ptr<Http>& http_;
+};
+
 bool StartsWith(const std::string& value, const std::string& prefix) {
     return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string ToLowerAscii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+bool IsSessionExpiredResponse(int status_code, const std::string& body) {
+    if (status_code == 404 || status_code == 410) {
+        return true;
+    }
+    if (status_code == 400) {
+        return ToLowerAscii(body).find("session") != std::string::npos;
+    }
+    return false;
 }
 
 bool IsSecureUrl(const std::string& url) {
@@ -215,19 +246,41 @@ uint32_t ExternalMcpClient::NextRequestId() {
     return id;
 }
 
+void ExternalMcpClient::ResetSession() {
+    session_id_.clear();
+    initialized_notification_sent_ = false;
+    resolve_tool_verified_ = false;
+}
+
+std::expected<void, std::string> ExternalMcpClient::PrewarmSession(
+    const CancellationCheck& is_cancelled) {
+    if (!configuration_error_.empty()) {
+        return std::unexpected(configuration_error_);
+    }
+    if (HasVerifiedSession()) {
+        return {};
+    }
+    const int64_t deadline_us = esp_timer_get_time() + kPrewarmDeadlineUs;
+    std::unique_ptr<Http> http;
+    ScopedHttpCloser closer(http);
+    return EnsureSession(http, deadline_us, is_cancelled);
+}
+
 std::expected<BilibiliAudioDescriptor, std::string> ExternalMcpClient::ResolveBilibiliAudio(
     const std::string& query, int page, const CancellationCheck& is_cancelled) {
     if (!configuration_error_.empty()) {
         return std::unexpected(configuration_error_);
     }
     const int64_t deadline_us = esp_timer_get_time() + kResolveDeadlineUs;
+    std::unique_ptr<Http> http;
+    ScopedHttpCloser closer(http);
 
-    auto initialized = EnsureSession(deadline_us, is_cancelled);
+    auto initialized = EnsureSession(http, deadline_us, is_cancelled);
     if (!initialized) {
         return std::unexpected(std::move(initialized.error()));
     }
 
-    auto result = CallResolveTool(query, page, deadline_us, is_cancelled);
+    auto result = CallResolveTool(http, query, page, deadline_us, is_cancelled);
     if (result) {
         return result;
     }
@@ -235,230 +288,313 @@ std::expected<BilibiliAudioDescriptor, std::string> ExternalMcpClient::ResolveBi
 }
 
 std::expected<void, std::string> ExternalMcpClient::EnsureSession(
-    int64_t deadline_us, const CancellationCheck& is_cancelled) {
-    if (!session_id_.empty()) {
+    std::unique_ptr<Http>& http, int64_t deadline_us, const CancellationCheck& is_cancelled) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (HasVerifiedSession()) {
+            return {};
+        }
+
+        const bool had_existing_session = !session_id_.empty();
+        if (session_id_.empty()) {
+            const uint32_t initialize_id = NextRequestId();
+            CJsonUniquePtr initialize(cJSON_CreateObject());
+            CJsonUniquePtr params(cJSON_CreateObject());
+            CJsonUniquePtr capabilities(cJSON_CreateObject());
+            CJsonUniquePtr client_info(cJSON_CreateObject());
+            if (initialize == nullptr || params == nullptr || capabilities == nullptr ||
+                client_info == nullptr) {
+                return std::unexpected("Failed to allocate Music MCP initialize request");
+            }
+            cJSON_AddStringToObject(initialize.get(), "jsonrpc", "2.0");
+            cJSON_AddNumberToObject(initialize.get(), "id", initialize_id);
+            cJSON_AddStringToObject(initialize.get(), "method", "initialize");
+            cJSON_AddStringToObject(params.get(), "protocolVersion", kProtocolVersion);
+            cJSON_AddItemToObject(params.get(), "capabilities", capabilities.release());
+            cJSON_AddStringToObject(client_info.get(), "name", "xiaozhi-esp32");
+            cJSON_AddStringToObject(client_info.get(), "version", "1");
+            cJSON_AddItemToObject(params.get(), "clientInfo", client_info.release());
+            cJSON_AddItemToObject(initialize.get(), "params", params.release());
+
+            auto initialize_body = SerializeJson(initialize.get());
+            if (!initialize_body) {
+                return std::unexpected(std::move(initialize_body.error()));
+            }
+            auto initialize_response =
+                PostJson(http, *initialize_body, false, deadline_us, is_cancelled);
+            if (!initialize_response) {
+                return std::unexpected(std::move(initialize_response.error()));
+            }
+            auto status = CheckResponseStatus(*initialize_response, "Music MCP initialize");
+            if (!status) {
+                return status;
+            }
+            if (!IsValidSessionId(initialize_response->session_id)) {
+                return std::unexpected("Music MCP initialize response has no valid session ID");
+            }
+            auto initialize_json = ParseMatchingResponse(initialize_response->body, initialize_id);
+            if (initialize_json == nullptr) {
+                return std::unexpected("Music MCP initialize response is not valid JSON-RPC");
+            }
+            auto initialize_result = GetResultObject(initialize_json.get());
+            if (!initialize_result) {
+                return std::unexpected(std::move(initialize_result.error()));
+            }
+            auto protocol_version = cJSON_GetObjectItem(*initialize_result, "protocolVersion");
+            if (!cJSON_IsString(protocol_version) ||
+                strcmp(protocol_version->valuestring, kProtocolVersion) != 0) {
+                return std::unexpected("Music MCP did not negotiate protocol version 2025-06-18");
+            }
+            session_id_ = std::move(initialize_response->session_id);
+            initialized_notification_sent_ = false;
+            resolve_tool_verified_ = false;
+        }
+
+        if (!initialized_notification_sent_) {
+            CJsonUniquePtr initialized(cJSON_CreateObject());
+            if (initialized == nullptr) {
+                return std::unexpected("Failed to allocate Music MCP initialized notification");
+            }
+            cJSON_AddStringToObject(initialized.get(), "jsonrpc", "2.0");
+            cJSON_AddStringToObject(initialized.get(), "method", "notifications/initialized");
+            auto initialized_body = SerializeJson(initialized.get());
+            if (!initialized_body) {
+                return std::unexpected(std::move(initialized_body.error()));
+            }
+            auto initialized_response =
+                PostJson(http, *initialized_body, true, deadline_us, is_cancelled);
+            if (!initialized_response) {
+                return std::unexpected(std::move(initialized_response.error()));
+            }
+            if (had_existing_session && attempt == 0 &&
+                IsSessionExpiredResponse(initialized_response->status_code,
+                                         initialized_response->body)) {
+                ResetSession();
+                continue;
+            }
+            if (initialized_response->status_code == 401 ||
+                initialized_response->status_code == 403 ||
+                IsSessionExpiredResponse(initialized_response->status_code,
+                                         initialized_response->body)) {
+                ResetSession();
+            }
+            auto status =
+                CheckResponseStatus(*initialized_response, "Music MCP initialized notification");
+            if (!status) {
+                return status;
+            }
+            initialized_notification_sent_ = true;
+        }
+
+        if (!resolve_tool_verified_) {
+            const uint32_t list_id = NextRequestId();
+            CJsonUniquePtr list(cJSON_CreateObject());
+            CJsonUniquePtr list_params(cJSON_CreateObject());
+            if (list == nullptr || list_params == nullptr) {
+                return std::unexpected("Failed to allocate Music MCP tools/list request");
+            }
+            cJSON_AddStringToObject(list.get(), "jsonrpc", "2.0");
+            cJSON_AddNumberToObject(list.get(), "id", list_id);
+            cJSON_AddStringToObject(list.get(), "method", "tools/list");
+            cJSON_AddItemToObject(list.get(), "params", list_params.release());
+            auto list_body = SerializeJson(list.get());
+            if (!list_body) {
+                return std::unexpected(std::move(list_body.error()));
+            }
+            auto list_response = PostJson(http, *list_body, true, deadline_us, is_cancelled);
+            if (!list_response) {
+                return std::unexpected(std::move(list_response.error()));
+            }
+            if (attempt == 0 &&
+                IsSessionExpiredResponse(list_response->status_code, list_response->body)) {
+                ResetSession();
+                continue;
+            }
+            if (list_response->status_code == 401 || list_response->status_code == 403 ||
+                IsSessionExpiredResponse(list_response->status_code, list_response->body)) {
+                ResetSession();
+            }
+            auto status = CheckResponseStatus(*list_response, "Music MCP tools/list");
+            if (!status) {
+                return status;
+            }
+            auto list_json = ParseMatchingResponse(list_response->body, list_id);
+            if (list_json == nullptr) {
+                return std::unexpected("Music MCP tools/list response is not valid JSON-RPC");
+            }
+            auto list_result = GetResultObject(list_json.get());
+            if (!list_result) {
+                return std::unexpected(std::move(list_result.error()));
+            }
+            auto tools = cJSON_GetObjectItem(*list_result, "tools");
+            bool found_resolve_tool = false;
+            if (cJSON_IsArray(tools)) {
+                cJSON* tool = nullptr;
+                cJSON_ArrayForEach (tool, tools) {
+                    auto name = cJSON_GetObjectItem(tool, "name");
+                    if (cJSON_IsString(name) && strcmp(name->valuestring, kResolveToolName) == 0) {
+                        found_resolve_tool = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_resolve_tool) {
+                ResetSession();
+                return std::unexpected("Music MCP does not expose resolve_bilibili_audio");
+            }
+            resolve_tool_verified_ = true;
+        }
         return {};
     }
-
-    const uint32_t initialize_id = NextRequestId();
-    CJsonUniquePtr initialize(cJSON_CreateObject());
-    CJsonUniquePtr params(cJSON_CreateObject());
-    CJsonUniquePtr capabilities(cJSON_CreateObject());
-    CJsonUniquePtr client_info(cJSON_CreateObject());
-    if (initialize == nullptr || params == nullptr || capabilities == nullptr ||
-        client_info == nullptr) {
-        return std::unexpected("Failed to allocate Music MCP initialize request");
-    }
-    cJSON_AddStringToObject(initialize.get(), "jsonrpc", "2.0");
-    cJSON_AddNumberToObject(initialize.get(), "id", initialize_id);
-    cJSON_AddStringToObject(initialize.get(), "method", "initialize");
-    cJSON_AddStringToObject(params.get(), "protocolVersion", kProtocolVersion);
-    cJSON_AddItemToObject(params.get(), "capabilities", capabilities.release());
-    cJSON_AddStringToObject(client_info.get(), "name", "xiaozhi-esp32");
-    cJSON_AddStringToObject(client_info.get(), "version", "1");
-    cJSON_AddItemToObject(params.get(), "clientInfo", client_info.release());
-    cJSON_AddItemToObject(initialize.get(), "params", params.release());
-
-    auto initialize_body = SerializeJson(initialize.get());
-    if (!initialize_body) {
-        return std::unexpected(std::move(initialize_body.error()));
-    }
-    auto initialize_response =
-        PostJson(std::move(*initialize_body), false, deadline_us, is_cancelled);
-    if (!initialize_response) {
-        return std::unexpected(std::move(initialize_response.error()));
-    }
-    auto status = CheckResponseStatus(*initialize_response, "Music MCP initialize");
-    if (!status) {
-        return status;
-    }
-    if (!IsValidSessionId(initialize_response->session_id)) {
-        return std::unexpected("Music MCP initialize response has no valid session ID");
-    }
-    auto initialize_json = ParseMatchingResponse(initialize_response->body, initialize_id);
-    if (initialize_json == nullptr) {
-        return std::unexpected("Music MCP initialize response is not valid JSON-RPC");
-    }
-    auto initialize_result = GetResultObject(initialize_json.get());
-    if (!initialize_result) {
-        return std::unexpected(std::move(initialize_result.error()));
-    }
-    auto protocol_version = cJSON_GetObjectItem(*initialize_result, "protocolVersion");
-    if (!cJSON_IsString(protocol_version) ||
-        strcmp(protocol_version->valuestring, kProtocolVersion) != 0) {
-        return std::unexpected("Music MCP did not negotiate protocol version 2025-06-18");
-    }
-    session_id_ = std::move(initialize_response->session_id);
-
-    CJsonUniquePtr initialized(cJSON_CreateObject());
-    if (initialized == nullptr) {
-        session_id_.clear();
-        return std::unexpected("Failed to allocate Music MCP initialized notification");
-    }
-    cJSON_AddStringToObject(initialized.get(), "jsonrpc", "2.0");
-    cJSON_AddStringToObject(initialized.get(), "method", "notifications/initialized");
-    auto initialized_body = SerializeJson(initialized.get());
-    if (!initialized_body) {
-        session_id_.clear();
-        return std::unexpected(std::move(initialized_body.error()));
-    }
-    auto initialized_response =
-        PostJson(std::move(*initialized_body), true, deadline_us, is_cancelled);
-    if (!initialized_response) {
-        session_id_.clear();
-        return std::unexpected(std::move(initialized_response.error()));
-    }
-    status = CheckResponseStatus(*initialized_response, "Music MCP initialized notification");
-    if (!status) {
-        session_id_.clear();
-        return status;
-    }
-
-    const uint32_t list_id = NextRequestId();
-    CJsonUniquePtr list(cJSON_CreateObject());
-    CJsonUniquePtr list_params(cJSON_CreateObject());
-    if (list == nullptr || list_params == nullptr) {
-        session_id_.clear();
-        return std::unexpected("Failed to allocate Music MCP tools/list request");
-    }
-    cJSON_AddStringToObject(list.get(), "jsonrpc", "2.0");
-    cJSON_AddNumberToObject(list.get(), "id", list_id);
-    cJSON_AddStringToObject(list.get(), "method", "tools/list");
-    cJSON_AddItemToObject(list.get(), "params", list_params.release());
-    auto list_body = SerializeJson(list.get());
-    if (!list_body) {
-        session_id_.clear();
-        return std::unexpected(std::move(list_body.error()));
-    }
-    auto list_response = PostJson(std::move(*list_body), true, deadline_us, is_cancelled);
-    if (!list_response) {
-        session_id_.clear();
-        return std::unexpected(std::move(list_response.error()));
-    }
-    status = CheckResponseStatus(*list_response, "Music MCP tools/list");
-    if (!status) {
-        session_id_.clear();
-        return status;
-    }
-    auto list_json = ParseMatchingResponse(list_response->body, list_id);
-    if (list_json == nullptr) {
-        session_id_.clear();
-        return std::unexpected("Music MCP tools/list response is not valid JSON-RPC");
-    }
-    auto list_result = GetResultObject(list_json.get());
-    if (!list_result) {
-        session_id_.clear();
-        return std::unexpected(std::move(list_result.error()));
-    }
-    auto tools = cJSON_GetObjectItem(*list_result, "tools");
-    bool found_resolve_tool = false;
-    if (cJSON_IsArray(tools)) {
-        cJSON* tool = nullptr;
-        cJSON_ArrayForEach (tool, tools) {
-            auto name = cJSON_GetObjectItem(tool, "name");
-            if (cJSON_IsString(name) && strcmp(name->valuestring, kResolveToolName) == 0) {
-                found_resolve_tool = true;
-                break;
-            }
-        }
-    }
-    if (!found_resolve_tool) {
-        session_id_.clear();
-        return std::unexpected("Music MCP does not expose resolve_bilibili_audio");
-    }
-    return {};
+    return std::unexpected("Music MCP session could not be initialized");
 }
 
 std::expected<ExternalMcpClient::HttpResponse, std::string> ExternalMcpClient::PostJson(
-    std::string body, bool include_session, int64_t deadline_us,
+    std::unique_ptr<Http>& http, const std::string& body, bool include_session, int64_t deadline_us,
     const CancellationCheck& is_cancelled) {
-    if (is_cancelled()) {
-        return std::unexpected("Music request was cancelled");
-    }
-    const int64_t remaining_us = deadline_us - esp_timer_get_time();
-    if (remaining_us <= 0) {
-        return std::unexpected("Music MCP request timed out");
-    }
-    const int timeout_ms = std::min<int64_t>(kMaximumHttpTimeoutMs, (remaining_us + 999) / 1000);
-
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return std::unexpected("Network interface is unavailable");
     }
-    auto http = network->CreateHttp(0);
-    if (http == nullptr) {
-        return std::unexpected("Failed to create Music MCP HTTP client");
-    }
-    http->SetTimeout(timeout_ms);
-    http->SetKeepAlive(false);
-    http->SetHeader("Authorization", "Bearer " + bearer_token_);
-    http->SetHeader("Accept", "application/json, text/event-stream");
-    http->SetHeader("Content-Type", "application/json");
-    http->SetHeader("MCP-Protocol-Version", kProtocolVersion);
-    if (include_session) {
-        http->SetHeader("MCP-Session-Id", session_id_);
-    }
-    http->SetContent(std::move(body));
 
-    auto opened = http->Open("POST", endpoint_);
-    if (!opened) {
-        return std::unexpected("Failed to connect to Music MCP: " + opened.error().ToString());
-    }
-    const int64_t status_remaining_us = deadline_us - esp_timer_get_time();
-    if (status_remaining_us <= 0) {
-        http->Close();
-        return std::unexpected("Music MCP request timed out");
-    }
-    http->SetTimeout(std::min<int64_t>(kMaximumHttpTimeoutMs, (status_remaining_us + 999) / 1000));
-    auto status = http->GetStatusCode();
-    if (!status) {
-        http->Close();
-        return std::unexpected("Failed to read Music MCP HTTP status: " +
-                               status.error().ToString());
-    }
-
-    HttpResponse response;
-    response.status_code = *status;
-    response.session_id = http->GetResponseHeader("mcp-session-id");
-    if (response.status_code != 202 && response.status_code != 204) {
-        std::array<char, 1024> buffer;
-        while (!is_cancelled()) {
-            const int64_t read_remaining_us = deadline_us - esp_timer_get_time();
-            if (read_remaining_us <= 0) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (is_cancelled()) {
+            if (http != nullptr) {
                 http->Close();
-                return std::unexpected("Music MCP request timed out");
+                http.reset();
             }
-            http->SetTimeout(
-                std::min<int64_t>(kMaximumHttpTimeoutMs, (read_remaining_us + 999) / 1000));
-            auto read = http->Read(buffer.data(), buffer.size());
-            if (!read) {
-                http->Close();
-                return std::unexpected("Failed to read Music MCP response: " +
-                                       read.error().ToString());
-            }
-            if (*read == 0) {
-                break;
-            }
-            if (*read < 0) {
-                http->Close();
-                return std::unexpected("Music MCP returned a negative HTTP read length");
-            }
-            if (response.body.size() + static_cast<size_t>(*read) > kMaximumResponseBytes) {
-                http->Close();
-                return std::unexpected("Music MCP response exceeds 16 KiB");
-            }
-            response.body.append(buffer.data(), *read);
+            return std::unexpected("Music request was cancelled");
         }
+        const int64_t remaining_us = deadline_us - esp_timer_get_time();
+        if (remaining_us <= 0) {
+            if (http != nullptr) {
+                http->Close();
+                http.reset();
+            }
+            return std::unexpected("Music MCP request timed out");
+        }
+        const int timeout_ms =
+            std::min<int64_t>(kMaximumHttpTimeoutMs, (remaining_us + 999) / 1000);
+
+        const bool reusing_connection = (http != nullptr);
+        if (http == nullptr) {
+            http = network->CreateHttp(0);
+            if (http == nullptr) {
+                return std::unexpected("Failed to create Music MCP HTTP client");
+            }
+        }
+
+        http->SetTimeout(timeout_ms);
+        http->SetKeepAlive(true);
+        http->SetHeader("Authorization", "Bearer " + bearer_token_);
+        http->SetHeader("Accept", "application/json, text/event-stream");
+        http->SetHeader("Content-Type", "application/json");
+        http->SetHeader("MCP-Protocol-Version", kProtocolVersion);
+        if (include_session) {
+            http->SetHeader("MCP-Session-Id", session_id_);
+        }
+        http->SetContent(std::string(body));
+
+        auto opened = http->Open("POST", endpoint_);
+        if (!opened) {
+            http->Close();
+            http.reset();
+            if (reusing_connection && attempt == 0 && !is_cancelled()) {
+                continue;
+            }
+            return std::unexpected("Failed to connect to Music MCP: " + opened.error().ToString());
+        }
+
+        const int64_t status_remaining_us = deadline_us - esp_timer_get_time();
+        if (status_remaining_us <= 0) {
+            http->Close();
+            http.reset();
+            return std::unexpected("Music MCP request timed out");
+        }
+        http->SetTimeout(
+            std::min<int64_t>(kMaximumHttpTimeoutMs, (status_remaining_us + 999) / 1000));
+        auto status = http->GetStatusCode();
+        if (!status) {
+            http->Close();
+            http.reset();
+            if (reusing_connection && attempt == 0 && !is_cancelled()) {
+                continue;
+            }
+            return std::unexpected("Failed to read Music MCP HTTP status: " +
+                                   status.error().ToString());
+        }
+
+        HttpResponse response;
+        response.status_code = *status;
+        response.session_id = http->GetResponseHeader("mcp-session-id");
+
+        const std::string transfer_encoding =
+            ToLowerAscii(http->GetResponseHeader("transfer-encoding"));
+        const std::string content_length = http->GetResponseHeader("content-length");
+        const bool is_chunked = transfer_encoding.find("chunked") != std::string::npos;
+        const bool has_no_body = response.status_code == 202 || response.status_code == 204 ||
+                                 (!is_chunked && content_length == "0");
+
+        if (!has_no_body) {
+            auto buffer = std::make_unique<std::array<char, 1024>>();
+            bool retry_fresh_connection = false;
+            while (!is_cancelled()) {
+                const int64_t read_remaining_us = deadline_us - esp_timer_get_time();
+                if (read_remaining_us <= 0) {
+                    http->Close();
+                    http.reset();
+                    return std::unexpected("Music MCP request timed out");
+                }
+                http->SetTimeout(
+                    std::min<int64_t>(kMaximumHttpTimeoutMs, (read_remaining_us + 999) / 1000));
+                auto read = http->Read(buffer->data(), buffer->size());
+                if (!read) {
+                    http->Close();
+                    http.reset();
+                    if (reusing_connection && attempt == 0 && response.body.empty() &&
+                        !is_cancelled()) {
+                        retry_fresh_connection = true;
+                        break;
+                    }
+                    return std::unexpected("Failed to read Music MCP response: " +
+                                           read.error().ToString());
+                }
+                if (*read == 0) {
+                    break;
+                }
+                if (*read < 0) {
+                    http->Close();
+                    http.reset();
+                    return std::unexpected("Music MCP returned a negative HTTP read length");
+                }
+                if (response.body.size() + static_cast<size_t>(*read) > kMaximumResponseBytes) {
+                    http->Close();
+                    http.reset();
+                    return std::unexpected("Music MCP response exceeds 16 KiB");
+                }
+                response.body.append(buffer->data(), *read);
+            }
+            if (retry_fresh_connection) {
+                continue;
+            }
+        }
+
+        if (is_cancelled()) {
+            http->Close();
+            http.reset();
+            return std::unexpected("Music request was cancelled");
+        }
+        const std::string conn_header = ToLowerAscii(http->GetResponseHeader("connection"));
+        if (conn_header.find("close") != std::string::npos) {
+            http->Close();
+            http.reset();
+        }
+        return response;
     }
-    http->Close();
-    if (is_cancelled()) {
-        return std::unexpected("Music request was cancelled");
-    }
-    return response;
+    return std::unexpected("Failed to connect to Music MCP");
 }
 
 std::expected<BilibiliAudioDescriptor, std::string> ExternalMcpClient::CallResolveTool(
-    const std::string& query, int page, int64_t deadline_us,
+    std::unique_ptr<Http>& http, const std::string& query, int page, int64_t deadline_us,
     const CancellationCheck& is_cancelled) {
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint32_t call_id = NextRequestId();
@@ -482,17 +618,21 @@ std::expected<BilibiliAudioDescriptor, std::string> ExternalMcpClient::CallResol
         if (!body) {
             return std::unexpected(std::move(body.error()));
         }
-        auto response = PostJson(std::move(*body), true, deadline_us, is_cancelled);
+        auto response = PostJson(http, *body, true, deadline_us, is_cancelled);
         if (!response) {
             return std::unexpected(std::move(response.error()));
         }
-        if ((response->status_code == 404 || response->status_code == 410) && attempt == 0) {
-            session_id_.clear();
-            auto initialized = EnsureSession(deadline_us, is_cancelled);
+        if (IsSessionExpiredResponse(response->status_code, response->body) && attempt == 0) {
+            ResetSession();
+            auto initialized = EnsureSession(http, deadline_us, is_cancelled);
             if (!initialized) {
                 return std::unexpected(std::move(initialized.error()));
             }
             continue;
+        }
+        if (response->status_code == 401 || response->status_code == 403 ||
+            IsSessionExpiredResponse(response->status_code, response->body)) {
+            ResetSession();
         }
         auto status = CheckResponseStatus(*response, "Music MCP tools/call");
         if (!status) {
