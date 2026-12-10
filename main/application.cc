@@ -361,6 +361,11 @@ void Application::HandleNetworkConnectedEvent() {
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
     }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    if (state == kDeviceStateIdle) {
+        bilibili_playback_.PrewarmSession();
+    }
+#endif
 
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
@@ -412,6 +417,9 @@ void Application::HandleActivationDoneEvent() {
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
     if (!has_error) {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+        bilibili_playback_.PrewarmSession();
+#endif
         Schedule([this]() {
             // Play the success sound to indicate the device is ready
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);

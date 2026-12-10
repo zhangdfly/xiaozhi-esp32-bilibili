@@ -37,6 +37,7 @@ public:
     ~BilibiliPlaybackController();
 
     bool Start();
+    void PrewarmSession();
     std::expected<void, std::string> RequestPlayback(std::string query, int page,
                                                      bool server_audio_active,
                                                      RequestCompletion completion);
@@ -77,8 +78,10 @@ private:
     esp_timer_handle_t request_timer_ = nullptr;
     std::atomic<uint32_t> generation_{0};
     std::atomic<bool> worker_stopped_{false};
+    std::atomic<bool> prewarm_cancelled_{false};
     State state_ = State::Idle;
     bool worker_started_ = false;
+    bool prewarm_requested_ = false;
     bool server_tts_seen_ = false;
     bool server_tts_active_ = false;
     bool waiting_for_server_audio_drain_ = false;

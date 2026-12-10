@@ -10,7 +10,7 @@
 namespace {
 constexpr uint32_t kWorkerStackSize = 8192;
 constexpr UBaseType_t kWorkerPriority = 2;
-constexpr int64_t kPreparationTimeoutUs = 25LL * 1000 * 1000;
+constexpr int64_t kPreparationTimeoutUs = 26LL * 1000 * 1000;
 constexpr int64_t kServerTtsGraceUs = 4000LL * 1000;
 const char* TAG = "BilibiliPlayback";
 
@@ -106,6 +106,7 @@ BilibiliPlaybackController::BilibiliPlaybackController(AudioService& audio_servi
       media_player_(audio_service) {}
 
 BilibiliPlaybackController::~BilibiliPlaybackController() {
+    prewarm_cancelled_.store(true);
     worker_stopped_.store(true);
     condition_.notify_all();
     media_player_.Stop();
@@ -160,6 +161,22 @@ bool BilibiliPlaybackController::Start() {
     return true;
 }
 
+void BilibiliPlaybackController::PrewarmSession() {
+    if (!mcp_client_.IsConfigured()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!worker_started_ || worker_stopped_.load() || state_ != State::Idle ||
+            pending_request_ != nullptr || current_request_ != nullptr) {
+            return;
+        }
+        prewarm_cancelled_.store(false);
+        prewarm_requested_ = true;
+    }
+    condition_.notify_all();
+}
+
 std::expected<void, std::string> BilibiliPlaybackController::RequestPlayback(
     std::string query, int page, bool server_audio_active, RequestCompletion completion) {
     query = TrimAsciiWhitespace(std::move(query));
@@ -187,6 +204,7 @@ std::expected<void, std::string> BilibiliPlaybackController::RequestPlayback(
         if (!worker_started_ || worker_stopped_.load()) {
             return std::unexpected("Bilibili playback worker is unavailable");
         }
+        prewarm_requested_ = false;
         CancelOutputTimerLocked();
         CancelRequestTimerLocked();
         previous_pending = std::move(pending_request_);
@@ -233,6 +251,8 @@ bool BilibiliPlaybackController::Stop() {
     bool had_active = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        prewarm_requested_ = false;
+        prewarm_cancelled_.store(true);
         had_active = state_ != State::Idle || pending_request_ != nullptr ||
                      current_request_ != nullptr || media_player_.IsActive();
         CancelOutputTimerLocked();
@@ -358,14 +378,33 @@ void BilibiliPlaybackController::RequestTimerEntry(void* arg) {
 void BilibiliPlaybackController::WorkerTask() {
     while (!worker_stopped_.load()) {
         std::shared_ptr<Request> request;
+        bool run_prewarm = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait(
-                lock, [this]() { return worker_stopped_.load() || pending_request_ != nullptr; });
+            condition_.wait(lock, [this]() {
+                return worker_stopped_.load() || pending_request_ != nullptr || prewarm_requested_;
+            });
             if (worker_stopped_.load()) {
                 break;
             }
-            request = std::move(pending_request_);
+            if (pending_request_ != nullptr) {
+                prewarm_requested_ = false;
+                request = std::move(pending_request_);
+            } else if (prewarm_requested_) {
+                prewarm_requested_ = false;
+                run_prewarm = true;
+            }
+        }
+
+        if (run_prewarm) {
+            auto prewarmed = mcp_client_.PrewarmSession(
+                [this]() { return worker_stopped_.load() || prewarm_cancelled_.load(); });
+            if (!prewarmed) {
+                ESP_LOGW(TAG, "Music MCP session prewarm failed: %s", prewarmed.error().c_str());
+            } else {
+                ESP_LOGI(TAG, "Music MCP session ready");
+            }
+            continue;
         }
 
         auto descriptor = mcp_client_.ResolveBilibiliAudio(

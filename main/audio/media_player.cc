@@ -15,7 +15,7 @@
 #include "ogg_demuxer.h"
 
 namespace {
-constexpr int kHttpTimeoutMs = 10000;
+constexpr int kHttpTimeoutMs = 15000;
 constexpr size_t kHttpReadBufferSize = 1024;
 constexpr size_t kBufferedPacketCapacity = 128;
 constexpr size_t kReadHighWatermark = 64;
