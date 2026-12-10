@@ -115,6 +115,9 @@ void Application::Initialize() {
             board.GetDisplay()->SetChatMessage("assistant", ready.title.c_str());
             if (GetDeviceState() == kDeviceStateListening) {
                 SetDeviceState(kDeviceStateIdle);
+            } else if (GetDeviceState() == kDeviceStateIdle &&
+                       !audio_service_.IsWakeWordRunning()) {
+                audio_service_.EnableWakeWordDetection(true);
             }
         });
     });
@@ -1039,9 +1042,13 @@ void Application::HandleWakeWordDetectedEvent() {
             // Re-enable wake word detection as it was stopped by the detection itself
             audio_service_.EnableWakeWordDetection(true);
         } else {
-            // Play popup sound and start listening again
+            // Transition to listening first so OnIncomingAudio rejects trailing
+            // TTS packets, then flush queued TTS audio immediately so wake-word
+            // interruption does not stall on buffered playback before opening
+            // the microphone.
             play_popup_on_listening_ = true;
             SetListeningMode(GetDefaultListeningMode());
+            audio_service_.ResetDecoder();
         }
     } else if (state == kDeviceStateActivating) {
         // Restart the activation check if the wake word is detected during activation

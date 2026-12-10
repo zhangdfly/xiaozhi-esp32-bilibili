@@ -988,9 +988,48 @@ config USE_AUDIO_PROCESSOR
     default y
     depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     help
-        Enable the shared AFE uplink path with AEC and VAD. Noise suppression
-        is not enabled because this project does not provide an NSNet model.
+        Enable the shared AFE uplink path with AEC and VAD. WebRTC noise
+        suppression and AFE AGC can optionally be enabled below.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config AFE_ENABLE_WEBRTC_NS
+    bool "Enable AFE WebRTC Noise Suppression"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Enable lightweight WebRTC noise suppression (ns_level=2) inside the
+        shared AFE pipeline without requiring an NSNet model in flash.
+        Helpful for reducing steady household noise (AC, fans) when capturing
+        soft or far-field speech; keep configurable for acoustic A/B testing.
+
+config AFE_ENABLE_AGC
+    bool "Enable AFE Automatic Gain Control (AGC)"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Enable AFE automatic gain control to normalize soft or far-field
+        speech toward the configured target level. When WakeNet is active,
+        ESP-SR uses WakeNet-guided AGC (AFE_AGC_MODE_WAKENET), estimating
+        volume gain from the detected wake word without amplifying idle noise.
+
+config AFE_AGC_TARGET_LEVEL_DBFS
+    int "AFE AGC Target Level (-dBFS)"
+    default 3
+    range 1 15
+    depends on AFE_ENABLE_AGC
+    help
+        Target output envelope level in -dBFS for AFE AGC (default 3 means
+        -3 dBFS). Smaller values produce louder normalized uplink speech.
+
+config AFE_WAKENET_AGGRESSIVE_MODE
+    bool "Use Aggressive WakeNet Detection Mode (DET_MODE_95)"
+    default n
+    depends on USE_AFE_WAKE_WORD
+    help
+        Switch WakeNet from DET_MODE_90 (Normal) to DET_MODE_95 (Aggressive)
+        for higher wake-word recall. Recommended for young children with
+        unclear pronunciation and for wake-word interruption during local
+        music playback on boards without hardware AEC reference.
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
@@ -1169,6 +1208,60 @@ menu "TAIJIPAI_S3_CONFIG"
     default y
     help
         启动双声道
+endmenu
+
+menu "M5Stack CoreS3 Child Hands-Free Listening"
+    depends on BOARD_TYPE_M5STACK_CORE_S3
+
+    config CORES3_CHILD_LISTENING_MODE
+        bool "Enable CoreS3 child hands-free listening defaults"
+        default n
+        help
+            Enable child-friendly hands-free defaults for M5Stack CoreS3:
+            replaces accidental-prone short-tap chat toggling with a continuous
+            single-finger long-press (default 1500 ms) while keeping boot-time
+            short-tap Wi-Fi provisioning intact, and raises default ES7210
+            microphone gain from 30 dB to 35 dB (hardware step 34.5 dB).
+
+    choice CORES3_TOUCH_CHAT_MODE
+        prompt "CoreS3 Default Touchscreen Chat Trigger Mode"
+        default CORES3_TOUCH_CHAT_LONG_PRESS if CORES3_CHILD_LISTENING_MODE
+        default CORES3_TOUCH_CHAT_SHORT_TAP
+        help
+            Select the default touchscreen gesture used to trigger
+            ToggleChatState() during normal operation. Short-tap Wi-Fi
+            provisioning during kDeviceStateStarting is always preserved to
+            prevent lockout. Can also be overridden at runtime via NVS / MCP.
+
+        config CORES3_TOUCH_CHAT_SHORT_TAP
+            bool "Short tap (< 500 ms, legacy)"
+
+        config CORES3_TOUCH_CHAT_LONG_PRESS
+            bool "Continuous single-finger long press (anti-accidental touch)"
+
+        config CORES3_TOUCH_CHAT_DISABLED
+            bool "Disabled (voice wake only; boot Wi-Fi tap still enabled)"
+    endchoice
+
+    config CORES3_TOUCH_LONG_PRESS_MS
+        int "CoreS3 Long-Press Threshold (ms)"
+        default 1500
+        range 500 5000
+        help
+            Continuous single-finger hold duration in milliseconds required to
+            trigger ToggleChatState() when touchscreen mode is long_press.
+
+    config CORES3_INPUT_GAIN_DB
+        int "CoreS3 ES7210 Microphone Input Gain (dB)"
+        default 35 if CORES3_CHILD_LISTENING_MODE
+        default 30
+        range 0 37
+        help
+            Default ES7210 MIC1 analog gain in dB (hardware steps: 0..30 dB in
+            3 dB increments, 34.5 dB at 34..35, 36 dB at 36, 37.5 dB at 37).
+            35 selects the 34.5 dB hardware step (+4.5 dB over default 30 dB)
+            to improve soft child speech pickup while preserving headroom
+            against speaker bleed during Bilibili playback.
 endmenu
 
 endmenu

@@ -150,7 +150,13 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+#if CONFIG_AFE_ENABLE_WEBRTC_NS
+    afe_config->ns_init = true;
+    afe_config->ns_model_name = nullptr;
+    afe_config->afe_ns_mode = AFE_NS_MODE_WEBRTC;
+#else
     afe_config->ns_init = false;
+#endif
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
     afe_config->vad_min_noise_ms = 100;
@@ -158,6 +164,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         afe_config->vad_model_name = vad_model_name;
     }
     afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;
+#if CONFIG_AFE_WAKENET_AGGRESSIVE_MODE
+    afe_config->wakenet_mode = DET_MODE_95;
+#else
+    afe_config->wakenet_mode = DET_MODE_90;
+#endif
     afe_config->wakenet_model_name = nullptr;
     afe_config->wakenet_model_name_2 = nullptr;
     if (wake_detector_ == WakeDetector::kWakeNet && models_ != nullptr) {
@@ -175,7 +186,13 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
             afe_config->wakenet_model_name_2 = wakenet_models[1];
         }
     }
+#if CONFIG_AFE_ENABLE_AGC
+    afe_config->agc_init = true;
+    afe_config->agc_mode = afe_config->wakenet_init ? AFE_AGC_MODE_WAKENET : AFE_AGC_MODE_WEBRTC;
+    afe_config->agc_target_level_dbfs = CONFIG_AFE_AGC_TARGET_LEVEL_DBFS;
+#else
     afe_config->agc_init = false;
+#endif
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
@@ -240,7 +257,24 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+#if CONFIG_AFE_WAKENET_AGGRESSIVE_MODE
+    const char* wakenet_mode_str = "DET_MODE_95";
+#else
+    const char* wakenet_mode_str = "DET_MODE_90";
+#endif
+#if CONFIG_AFE_ENABLE_WEBRTC_NS
+    const char* ns_str = "webrtc";
+#else
+    const char* ns_str = "off";
+#endif
+#if CONFIG_AFE_ENABLE_AGC
+    const char* agc_str = wake_detector_ == WakeDetector::kWakeNet ? "wakenet" : "webrtc";
+#else
+    const char* agc_str = "off";
+#endif
+    ESP_LOGI(TAG,
+             "Initialized FD AFE, detector: %s (%s), AEC: %s, NS: %s, AGC: %s, feed: %d, fetch: %d",
+             detector, wakenet_mode_str, codec_->input_reference() ? "on" : "off", ns_str, agc_str,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
