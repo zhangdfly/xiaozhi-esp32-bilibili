@@ -4,6 +4,7 @@
 #include "cjson_utils.h"
 #include "display.h"
 #include "lvgl_theme.h"
+#include "ota_assets_policy.h"
 #if HAVE_LVGL
 #include <spi_flash_mmap.h>
 #endif
@@ -488,7 +489,11 @@ bool Assets::EmoteStrategy::Apply(Assets* assets, bool refresh_display_theme) {
 
 bool Assets::Download(std::string url,
                       std::function<void(int progress, size_t speed)> progress_callback) {
-    ESP_LOGI(TAG, "Downloading new version of assets from %s", url.c_str());
+    ESP_LOGI(TAG, "Downloading new version of assets from %s", RedactUrlForLog(url).c_str());
+    if (partition_ == nullptr) {
+        ESP_LOGE(TAG, "Assets partition not found");
+        return false;
+    }
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);

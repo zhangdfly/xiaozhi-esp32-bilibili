@@ -6,7 +6,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CORES3_DIR = ROOT / "main" / "boards" / "m5stack" / "core-s3"
+MAIN_DIR = ROOT / "main"
+CORES3_DIR = MAIN_DIR / "boards" / "m5stack" / "core-s3"
+MANAGED_CJSON = ROOT / "managed_components" / "espressif__cjson" / "cJSON"
 
 
 TOUCH_GUARD_TEST_DRIVER = r"""
@@ -14,6 +16,16 @@ TOUCH_GUARD_TEST_DRIVER = r"""
 #include <cstdio>
 
 #include "touch_guard.h"
+
+static TouchAction ReleaseFully(CoreS3TouchGuard& guard, int64_t release_ms,
+                                bool is_starting_state) {
+    // 20 ms polls: 0, 20, 40, 60 ms remain inside debounce window; 80 ms (> 60 ms) finalizes.
+    assert(guard.Update(0, release_ms, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, release_ms + 20, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, release_ms + 40, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, release_ms + 60, is_starting_state) == TouchAction::kNone);
+    return guard.Update(0, release_ms + 80, is_starting_state);
+}
 
 static void TestModeParsingAndClamping() {
     assert(std::string_view(TouchChatModeToString(TouchChatMode::kShortTap)) == "short_tap");
@@ -34,7 +46,7 @@ static void TestModeParsingAndClamping() {
     assert(ClampCoreS3LongPressMs(9999) == kCoreS3MaxLongPressMs);
 }
 
-static void TestLongPressAntiAccidentalTouch() {
+static void TestLongPressWithReleaseDebounceAndHintCooldown() {
     CoreS3TouchGuard guard(TouchChatMode::kLongPress, 1500);
     assert(guard.GetMode() == TouchChatMode::kLongPress);
     assert(guard.GetLongPressMs() == 1500);
@@ -42,52 +54,61 @@ static void TestLongPressAntiAccidentalTouch() {
     // Idle release without press does nothing.
     assert(guard.Update(0, 0, false) == TouchAction::kNone);
 
-    // Child short tap (200 ms) must be ignored during normal operation.
+    // First blocked short tap (200 ms) emits rate-limited long-press hint on confirmed release.
     assert(guard.Update(1, 1000, false) == TouchAction::kNone);
     assert(guard.Update(1, 1100, false) == TouchAction::kNone);
-    assert(guard.Update(0, 1200, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 1200, false) == TouchAction::kNotifyLongPressHint);
 
-    // Child medium press (1480 ms < 1500 ms) must be ignored.
+    // Second short tap within 3000 ms cooldown is silently ignored (no hint spam).
     assert(guard.Update(1, 2000, false) == TouchAction::kNone);
-    assert(guard.Update(1, 3480, false) == TouchAction::kNone);
-    assert(guard.Update(0, 3499, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 2150, false) == TouchAction::kNone);
 
-    // Deliberate single-finger continuous hold >= 1500 ms fires once and latches.
-    assert(guard.Update(1, 5000, false) == TouchAction::kNone);
-    assert(guard.Update(1, 6480, false) == TouchAction::kNone);
-    assert(guard.Update(1, 6500, false) == TouchAction::kToggleChat);
-    // Holding longer must not fire a second time.
-    assert(guard.Update(1, 7000, false) == TouchAction::kNone);
-    assert(guard.Update(1, 9000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 9100, false) == TouchAction::kNone);
+    // Short tap after 3000 ms cooldown emits hint again.
+    assert(guard.Update(1, 4500, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 4650, false) == TouchAction::kNotifyLongPressHint);
 
-    // Next fresh long press after release fires cleanly again.
+    // Continuous 1-finger hold with transient 40 ms release glitch (2 polls of 0) still succeeds!
     assert(guard.Update(1, 10000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 10500, false) == TouchAction::kNone);
+    assert(guard.Update(0, 10520, false) == TouchAction::kNone);
+    assert(guard.Update(0, 10540, false) == TouchAction::kNone);
+    assert(guard.Update(1, 10560, false) == TouchAction::kNone);
+    // Also test 60 ms glitch (3 polls of 0: 11020, 11040, 11060 -> recovers at 11080).
+    assert(guard.Update(0, 11020, false) == TouchAction::kNone);
+    assert(guard.Update(0, 11040, false) == TouchAction::kNone);
+    assert(guard.Update(0, 11060, false) == TouchAction::kNone);
+    assert(guard.Update(1, 11080, false) == TouchAction::kNone);
+    assert(guard.Update(1, 11480, false) == TouchAction::kNone);
     assert(guard.Update(1, 11500, false) == TouchAction::kToggleChat);
-    assert(guard.Update(0, 11600, false) == TouchAction::kNone);
+    // Holding longer and then releasing must NOT fire again and must NOT emit hint.
+    assert(guard.Update(1, 12500, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 12600, false) == TouchAction::kNone);
 }
 
-static void TestMultiTouchPalmRejection() {
+static void TestMultiTouchThumbGlitchVsPalmRejection() {
     CoreS3TouchGuard guard(TouchChatMode::kLongPress, 1500);
 
-    // Child grabs screen with 2 fingers from the start.
-    assert(guard.Update(2, 1000, false) == TouchAction::kNone);
-    assert(guard.Update(2, 3000, false) == TouchAction::kNone);
-    assert(guard.Update(1, 3500, false) == TouchAction::kNone);
-    assert(guard.Update(0, 3600, false) == TouchAction::kNone);
+    // Single-frame thumb ghost point (1 poll of num=2) must NOT cancel adult long press.
+    assert(guard.Update(1, 1000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 1500, false) == TouchAction::kNone);
+    assert(guard.Update(2, 1520, false) == TouchAction::kNone);
+    assert(guard.Update(1, 1540, false) == TouchAction::kNone);
+    assert(guard.Update(1, 2500, false) == TouchAction::kToggleChat);
+    assert(ReleaseFully(guard, 2600, false) == TouchAction::kNone);
 
-    // Starts with 1 finger, adds second finger mid-hold -> invalidated for whole cycle.
+    // Two consecutive polls of num=2 (palm/two-finger grab) invalidate the entire press cycle.
     assert(guard.Update(1, 5000, false) == TouchAction::kNone);
-    assert(guard.Update(1, 5800, false) == TouchAction::kNone);
-    assert(guard.Update(2, 5900, false) == TouchAction::kNone);
-    assert(guard.Update(1, 6100, false) == TouchAction::kNone);
+    assert(guard.Update(2, 5500, false) == TouchAction::kNone);
+    assert(guard.Update(2, 5520, false) == TouchAction::kNone);
+    assert(guard.Update(1, 5540, false) == TouchAction::kNone);
     assert(guard.Update(1, 8000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 8100, false) == TouchAction::kNone);
+    // Palm release also emits no hint.
+    assert(ReleaseFully(guard, 8100, false) == TouchAction::kNone);
 
-    // Subsequent clean single-finger long press works again.
+    // Clean single-finger long press works again afterwards.
     assert(guard.Update(1, 10000, false) == TouchAction::kNone);
     assert(guard.Update(1, 11500, false) == TouchAction::kToggleChat);
-    assert(guard.Update(0, 11600, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 11600, false) == TouchAction::kNone);
 }
 
 static void TestBootWifiProvisioningAlwaysPreserved() {
@@ -95,47 +116,49 @@ static void TestBootWifiProvisioningAlwaysPreserved() {
          {TouchChatMode::kShortTap, TouchChatMode::kLongPress, TouchChatMode::kDisabled}) {
         CoreS3TouchGuard guard(mode, 1500);
 
-        // Short tap (< 500 ms) during kDeviceStateStarting enters Wi-Fi config.
+        // Short tap (450 ms < 500 ms; even after 80 ms debounce confirmation, press
+        // duration is 450 ms) during kDeviceStateStarting enters Wi-Fi config.
         assert(guard.Update(1, 100, true) == TouchAction::kNone);
-        assert(guard.Update(0, 350, true) == TouchAction::kEnterWifiConfig);
+        assert(ReleaseFully(guard, 550, true) == TouchAction::kEnterWifiConfig);
 
-        // Long press during kDeviceStateStarting must NOT toggle chat or enter config.
+        // Long press (>= 500 ms) during kDeviceStateStarting must NOT toggle chat or enter config.
         assert(guard.Update(1, 1000, true) == TouchAction::kNone);
         assert(guard.Update(1, 3000, true) == TouchAction::kNone);
-        assert(guard.Update(0, 3100, true) == TouchAction::kNone);
+        assert(ReleaseFully(guard, 3100, true) == TouchAction::kNone);
 
         // Touch that began in Starting state and released after leaving Starting must not
-        // spuriously toggle chat.
+        // spuriously toggle chat or show hint.
         assert(guard.Update(1, 4000, true) == TouchAction::kNone);
-        assert(guard.Update(0, 4150, false) == TouchAction::kNone);
+        assert(ReleaseFully(guard, 4150, false) == TouchAction::kNone);
     }
 }
 
 static void TestDisabledAndShortTapAndRuntimeSwitch() {
     CoreS3TouchGuard guard(TouchChatMode::kDisabled, 1500);
 
-    // Disabled mode ignores both short taps and very long holds.
+    // Disabled mode ignores both short taps and very long holds (and emits no hint).
     assert(guard.Update(1, 1000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 1100, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 1100, false) == TouchAction::kNone);
     assert(guard.Update(1, 2000, false) == TouchAction::kNone);
     assert(guard.Update(1, 8000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 8100, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 8100, false) == TouchAction::kNone);
 
     // Runtime switch to legacy short_tap mode.
     guard.SetMode(TouchChatMode::kShortTap);
     assert(guard.Update(1, 10000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 10250, false) == TouchAction::kToggleChat);
+    assert(ReleaseFully(guard, 10250, false) == TouchAction::kToggleChat);
     // >= 500 ms does not trigger short_tap.
     assert(guard.Update(1, 11000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 11500, false) == TouchAction::kNone);
-    // Multi-finger short tap ignored in short_tap mode too.
+    assert(ReleaseFully(guard, 11500, false) == TouchAction::kNone);
+    // Confirmed 2-finger tap ignored in short_tap mode too.
     assert(guard.Update(2, 12000, false) == TouchAction::kNone);
-    assert(guard.Update(0, 12100, false) == TouchAction::kNone);
+    assert(guard.Update(2, 12020, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 12100, false) == TouchAction::kNone);
 
     // Runtime switch mid-press from short_tap -> disabled suppresses release trigger.
     assert(guard.Update(1, 13000, false) == TouchAction::kNone);
     guard.SetMode(TouchChatMode::kDisabled);
-    assert(guard.Update(0, 13100, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 13100, false) == TouchAction::kNone);
 
     // Runtime threshold update in long_press mode.
     guard.SetMode(TouchChatMode::kLongPress);
@@ -144,16 +167,147 @@ static void TestDisabledAndShortTapAndRuntimeSwitch() {
     assert(guard.Update(1, 20000, false) == TouchAction::kNone);
     assert(guard.Update(1, 21500, false) == TouchAction::kNone);
     assert(guard.Update(1, 22200, false) == TouchAction::kToggleChat);
-    assert(guard.Update(0, 22300, false) == TouchAction::kNone);
+    assert(ReleaseFully(guard, 22300, false) == TouchAction::kNone);
 }
 
 int main() {
     TestModeParsingAndClamping();
-    TestLongPressAntiAccidentalTouch();
-    TestMultiTouchPalmRejection();
+    TestLongPressWithReleaseDebounceAndHintCooldown();
+    TestMultiTouchThumbGlitchVsPalmRejection();
     TestBootWifiProvisioningAlwaysPreserved();
     TestDisabledAndShortTapAndRuntimeSwitch();
     std::printf("CoreS3TouchGuard host tests passed!\n");
+    return 0;
+}
+"""
+
+
+MINI_CJSON_HEADER = r"""
+#ifndef MINI_CJSON_H_
+#define MINI_CJSON_H_
+
+#include <cstring>
+
+struct cJSON {
+    cJSON* next = nullptr;
+    cJSON* child = nullptr;
+    int type = 0;  // 1=object, 2=string
+    char* valuestring = nullptr;
+    char* string = nullptr;
+};
+
+inline int cJSON_IsObject(const cJSON* item) { return item != nullptr && item->type == 1; }
+inline int cJSON_IsString(const cJSON* item) { return item != nullptr && item->type == 2; }
+inline const cJSON* cJSON_GetObjectItem(const cJSON* obj, const char* name) {
+    if (!cJSON_IsObject(obj) || name == nullptr) return nullptr;
+    for (const cJSON* it = obj->child; it != nullptr; it = it->next) {
+        if (it->string != nullptr && std::strcmp(it->string, name) == 0) {
+            return it;
+        }
+    }
+    return nullptr;
+}
+
+#endif
+"""
+
+
+OTA_ASSETS_TEST_DRIVER = r"""
+#include <cassert>
+#include <cstdio>
+
+#include "ota_assets_policy.h"
+
+static void TestUrlRedaction() {
+    assert(RedactUrlForLog("https://www.example.com/secret-path-123/assets.bin?sig=abc") ==
+           "https://www.example.com/<redacted>");
+    assert(RedactUrlForLog("http://127.0.0.1:18082/dl/tok/assets.bin") ==
+           "http://127.0.0.1:18082/<redacted>");
+    assert(RedactUrlForLog("https://www.example.com") == "https://www.example.com");
+    assert(RedactUrlForLog("https://www.example.com?q=secret") ==
+           "https://www.example.com/<redacted>");
+    assert(RedactUrlForLog("not-a-url") == "<redacted>");
+    assert(RedactUrlForLog("") == "<redacted>");
+    assert(RedactUrlForLog("https:///empty-host") == "<redacted>");
+}
+
+static void TestEvaluateOtaAssetsUpdate() {
+    const std::string sha_a =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string sha_a_upper =
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    const std::string sha_b =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    // New assets when local NVS is empty.
+    auto r1 = EvaluateOtaAssetsUpdate("https://example.com/p/assets.bin", sha_a_upper, "");
+    assert(r1.has_update);
+    assert(r1.url == "https://example.com/p/assets.bin");
+    assert(r1.sha256 == sha_a);
+
+    // Matching sha256 (case-insensitive) -> no update.
+    auto r2 = EvaluateOtaAssetsUpdate("https://example.com/p/assets.bin", sha_a_upper, sha_a);
+    assert(!r2.has_update);
+
+    // Different sha256 -> update.
+    auto r3 = EvaluateOtaAssetsUpdate("https://example.com/p/assets.bin", sha_b, sha_a);
+    assert(r3.has_update);
+    assert(r3.sha256 == sha_b);
+
+    // Invalid URL or empty sha256 -> rejected.
+    assert(!EvaluateOtaAssetsUpdate("", sha_a, "").has_update);
+    assert(!EvaluateOtaAssetsUpdate("file:///tmp/assets.bin", sha_a, "").has_update);
+    assert(!EvaluateOtaAssetsUpdate("https://example.com/p/assets.bin", "", "").has_update);
+}
+
+#ifdef USE_REAL_CJSON
+static void TestParseOtaAssetsJson() {
+    const char* json_new =
+        R"({"firmware":{"version":"2.5.0"},"assets":{"url":"https://ota.example.com/s/assets.bin","sha256":"AABBCC"}})";
+    cJSON* root = cJSON_Parse(json_new);
+    assert(root != nullptr);
+    auto r = ParseOtaAssetsResponse(root, "112233");
+    assert(r.has_update);
+    assert(r.url == "https://ota.example.com/s/assets.bin");
+    assert(r.sha256 == "aabbcc");
+
+    auto same = ParseOtaAssetsResponse(root, "aabbcc");
+    assert(!same.has_update);
+    cJSON_Delete(root);
+
+    cJSON* no_assets = cJSON_Parse(R"({"firmware":{"version":"2.5.0"}})");
+    assert(no_assets != nullptr);
+    assert(!ParseOtaAssetsResponse(no_assets, "").has_update);
+    cJSON_Delete(no_assets);
+
+    cJSON* bad_assets = cJSON_Parse(R"({"assets":{"url":"ftp://bad","sha256":"aabbcc"}})");
+    assert(bad_assets != nullptr);
+    assert(!ParseOtaAssetsResponse(bad_assets, "").has_update);
+    cJSON_Delete(bad_assets);
+}
+#else
+static void TestParseOtaAssetsJson() {
+    cJSON url_node{nullptr, nullptr, 2, const_cast<char*>("https://ota.example.com/s/assets.bin"),
+                   const_cast<char*>("url")};
+    cJSON sha_node{&url_node, nullptr, 2, const_cast<char*>("AABBCC"),
+                   const_cast<char*>("sha256")};
+    cJSON assets_obj{nullptr, &sha_node, 1, nullptr, const_cast<char*>("assets")};
+    cJSON root_obj{nullptr, &assets_obj, 1, nullptr, nullptr};
+
+    auto r = ParseOtaAssetsResponse(&root_obj, "112233");
+    assert(r.has_update);
+    assert(r.url == "https://ota.example.com/s/assets.bin");
+    assert(r.sha256 == "aabbcc");
+    assert(!ParseOtaAssetsResponse(&root_obj, "aabbcc").has_update);
+    assert(!ParseOtaAssetsResponse(nullptr, "").has_update);
+}
+#endif
+
+int main() {
+    TestUrlRedaction();
+    TestEvaluateOtaAssetsUpdate();
+    TestParseOtaAssetsJson();
+    std::printf("OtaAssetsPolicy host tests passed!\n");
     return 0;
 }
 """
@@ -195,13 +349,56 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             )
             self.assertIn("CoreS3TouchGuard host tests passed!", run_res.stdout)
 
+    def test_ota_assets_policy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src = tmp / "test_ota_assets_policy.cc"
+            exe = tmp / "test_ota_assets_policy"
+            src.write_text(OTA_ASSETS_TEST_DRIVER, encoding="utf-8")
+
+            cmd = [
+                "g++",
+                "-std=c++23",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{MAIN_DIR}",
+            ]
+            if (MANAGED_CJSON / "cJSON.c").exists():
+                cmd += [
+                    "-DUSE_REAL_CJSON",
+                    f"-I{MANAGED_CJSON}",
+                    str(src),
+                    str(MANAGED_CJSON / "cJSON.c"),
+                    "-o",
+                    str(exe),
+                ]
+            else:
+                (tmp / "cJSON.h").write_text(MINI_CJSON_HEADER, encoding="utf-8")
+                cmd += [f"-I{tmp}", str(src), "-o", str(exe)]
+
+            compile_res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"g++ failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+            )
+
+            run_res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+            )
+            self.assertIn("OtaAssetsPolicy host tests passed!", run_res.stdout)
+
     def test_kconfig_and_cores3_hardware_invariants(self):
-        kconfig = (ROOT / "main" / "Kconfig.projbuild").read_text(encoding="utf-8")
+        kconfig = (MAIN_DIR / "Kconfig.projbuild").read_text(encoding="utf-8")
         for symbol in (
             "config AFE_ENABLE_WEBRTC_NS",
             "config AFE_ENABLE_AGC",
             "config AFE_AGC_TARGET_LEVEL_DBFS",
-            "config AFE_WAKENET_AGGRESSIVE_MODE",
+            "config AFE_WAKENET_THRESHOLD_PERCENT",
             "config CORES3_CHILD_LISTENING_MODE",
             "config CORES3_TOUCH_CHAT_SHORT_TAP",
             "config CORES3_TOUCH_CHAT_LONG_PRESS",
@@ -210,6 +407,8 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "config CORES3_INPUT_GAIN_DB",
         ):
             self.assertIn(symbol, kconfig)
+        # Dead DET_MODE_95 option must not exist (ESP-SR 2.4.6 overwrites it on 1-mic).
+        self.assertNotIn("AFE_WAKENET_AGGRESSIVE_MODE", kconfig)
 
         # CoreS3 lacks a hardware speaker-to-ADC reference channel and must never
         # be added to CONFIG_USE_DEVICE_AEC's supported board list.
@@ -224,13 +423,29 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         cores3_cfg = (CORES3_DIR / "config.h").read_text(encoding="utf-8")
         self.assertRegex(cores3_cfg, r"#define\s+AUDIO_INPUT_REFERENCE\s+false\b")
 
-        afe_src = (ROOT / "main" / "audio" / "engines" / "afe_audio_engine.cc").read_text(
+        afe_src = (MAIN_DIR / "audio" / "engines" / "afe_audio_engine.cc").read_text(
             encoding="utf-8"
         )
         self.assertIn("afe_config->aec_init = codec_->input_reference();", afe_src)
         self.assertIn("CONFIG_AFE_ENABLE_WEBRTC_NS", afe_src)
         self.assertIn("CONFIG_AFE_ENABLE_AGC", afe_src)
-        self.assertIn("CONFIG_AFE_WAKENET_AGGRESSIVE_MODE", afe_src)
+        self.assertIn("CONFIG_AFE_WAKENET_THRESHOLD_PERCENT", afe_src)
+        self.assertIn("set_wakenet_threshold", afe_src)
+        self.assertNotIn("DET_MODE_95", afe_src)
+
+        ota_src = (MAIN_DIR / "ota.cc").read_text(encoding="utf-8")
+        self.assertIn("X-Assets-Sha256", ota_src)
+        self.assertIn("ParseOtaAssetsResponse", ota_src)
+        self.assertIn("RedactUrlForLog", ota_src)
+
+        assets_src = (MAIN_DIR / "assets.cc").read_text(encoding="utf-8")
+        self.assertIn("RedactUrlForLog", assets_src)
+
+        custom_ww = (MAIN_DIR / "audio" / "wake_words" / "custom_wake_word.cc").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("multinet_ == nullptr", custom_ww)
+        self.assertIn("multinet_model_data_ == nullptr", custom_ww)
 
 
 if __name__ == "__main__":

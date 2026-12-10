@@ -1014,22 +1014,26 @@ config AFE_ENABLE_AGC
 
 config AFE_AGC_TARGET_LEVEL_DBFS
     int "AFE AGC Target Level (-dBFS)"
-    default 3
+    default 6
     range 1 15
     depends on AFE_ENABLE_AGC
     help
-        Target output envelope level in -dBFS for AFE AGC (default 3 means
-        -3 dBFS). Smaller values produce louder normalized uplink speech.
+        Target output envelope level in -dBFS for AFE AGC (default 6 means
+        -6 dBFS, leaving headroom against clipping when paired with boosted
+        microphone analog gain; ESP-SR WakeNet AGC default is -9 dBFS).
 
-config AFE_WAKENET_AGGRESSIVE_MODE
-    bool "Use Aggressive WakeNet Detection Mode (DET_MODE_95)"
-    default n
+config AFE_WAKENET_THRESHOLD_PERCENT
+    int "WakeNet Detection Threshold Override (%)"
+    default 0
+    range 0 99
     depends on USE_AFE_WAKE_WORD
     help
-        Switch WakeNet from DET_MODE_90 (Normal) to DET_MODE_95 (Aggressive)
-        for higher wake-word recall. Recommended for young children with
-        unclear pronunciation and for wake-word interruption during local
-        music playback on boards without hardware AEC reference.
+        Optional override for WakeNet detection threshold applied via
+        afe_iface->set_wakenet_threshold(afe_data, 1, threshold).
+        0 keeps the WakeNet model built-in default threshold; non-zero values
+        are mapped to percent (clamped to 0.40..0.9999; lower is more sensitive).
+        ESP-SR 2.4.6 overwrites wakenet_mode to DET_MODE_90 on 1-mic pipelines,
+        so set_wakenet_threshold is the effective sensitivity control.
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"

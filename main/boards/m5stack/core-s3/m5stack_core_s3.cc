@@ -6,6 +6,7 @@
 #include <esp_timer.h>
 
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 #include "application.h"
@@ -345,6 +346,24 @@ private:
                          TouchChatModeToString(touch_guard_.GetMode()));
                 app.ToggleChatState();
                 break;
+            case TouchAction::kNotifyLongPressHint: {
+                const int32_t ms = touch_guard_.GetLongPressMs();
+                const int tenths = (ms + 50) / 100;
+                char hint[48];
+                if (tenths % 10 == 0) {
+                    std::snprintf(hint, sizeof(hint), "长按%d秒控制对话", tenths / 10);
+                } else {
+                    std::snprintf(hint, sizeof(hint), "长按%d.%d秒控制对话", tenths / 10,
+                                  tenths % 10);
+                }
+                std::string hint_str(hint);
+                app.Schedule([this, hint_str = std::move(hint_str)]() {
+                    if (auto* display = GetDisplay()) {
+                        display->ShowNotification(hint_str.c_str(), 1500);
+                    }
+                });
+                break;
+            }
             case TouchAction::kNone:
                 break;
         }

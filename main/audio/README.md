@@ -22,10 +22,11 @@ not created on the smaller targets.
 The AFE configuration currently uses `FD_LOW_COST` AEC (when the board provides
 a hardware reference channel) with `AEC_NLP_LEVEL_VERYAGGR`. Lightweight WebRTC
 noise suppression (`CONFIG_AFE_ENABLE_WEBRTC_NS`), AFE AGC
-(`CONFIG_AFE_ENABLE_AGC`, automatically using `AFE_AGC_MODE_WAKENET` when
-WakeNet is active), and aggressive WakeNet detection
-(`CONFIG_AFE_WAKENET_AGGRESSIVE_MODE`) are disabled by default and can be
-enabled via Kconfig without adding an NSNet flash model.
+(`CONFIG_AFE_ENABLE_AGC`, using `AFE_AGC_MODE_WAKENET` when WakeNet is active
+or `AFE_AGC_MODE_WEBRTC` otherwise), and WakeNet threshold override
+(`CONFIG_AFE_WAKENET_THRESHOLD_PERCENT` via `set_wakenet_threshold`) are
+disabled by default and can be configured via Kconfig without adding an NSNet
+flash model.
 
 When wake-word audio upload is enabled, the most recent two seconds of PCM are
 stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same

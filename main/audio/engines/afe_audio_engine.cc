@@ -1,5 +1,6 @@
 #include "afe_audio_engine.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <sstream>
@@ -92,10 +93,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
             }
         });
         if (!custom_wake_word_->Initialize(codec_, models_)) {
-            ESP_LOGE(TAG, "Failed to initialize MultiNet wake-word detector");
+            ESP_LOGW(TAG,
+                     "MultiNet wake-word detector failed to initialize; continuing without wake "
+                     "word so OTA/assets sync and manual chat remain available");
             custom_wake_word_.reset();
             wake_detector_ = WakeDetector::kNone;
-            return false;
         }
     } else if (wakenet_model_name != nullptr) {
         wake_detector_ = WakeDetector::kWakeNet;
@@ -164,11 +166,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         afe_config->vad_model_name = vad_model_name;
     }
     afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;
-#if CONFIG_AFE_WAKENET_AGGRESSIVE_MODE
-    afe_config->wakenet_mode = DET_MODE_95;
-#else
     afe_config->wakenet_mode = DET_MODE_90;
-#endif
     afe_config->wakenet_model_name = nullptr;
     afe_config->wakenet_model_name_2 = nullptr;
     if (wake_detector_ == WakeDetector::kWakeNet && models_ != nullptr) {
@@ -213,6 +211,14 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     }
 
     if (wake_detector_ == WakeDetector::kWakeNet) {
+#if defined(CONFIG_AFE_WAKENET_THRESHOLD_PERCENT) && CONFIG_AFE_WAKENET_THRESHOLD_PERCENT > 0
+        if (afe_iface_->set_wakenet_threshold != nullptr) {
+            const float threshold =
+                std::clamp(CONFIG_AFE_WAKENET_THRESHOLD_PERCENT / 100.0f, 0.40f, 0.9999f);
+            const int ret = afe_iface_->set_wakenet_threshold(afe_data_, 1, threshold);
+            ESP_LOGI(TAG, "Applied WakeNet threshold %.2f (ret=%d)", threshold, ret);
+        }
+#endif
         afe_iface_->disable_wakenet(afe_data_);
     }
     if (codec_->input_reference()) {
@@ -257,11 +263,6 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
-#if CONFIG_AFE_WAKENET_AGGRESSIVE_MODE
-    const char* wakenet_mode_str = "DET_MODE_95";
-#else
-    const char* wakenet_mode_str = "DET_MODE_90";
-#endif
 #if CONFIG_AFE_ENABLE_WEBRTC_NS
     const char* ns_str = "webrtc";
 #else
@@ -272,9 +273,8 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 #else
     const char* agc_str = "off";
 #endif
-    ESP_LOGI(TAG,
-             "Initialized FD AFE, detector: %s (%s), AEC: %s, NS: %s, AGC: %s, feed: %d, fetch: %d",
-             detector, wakenet_mode_str, codec_->input_reference() ? "on" : "off", ns_str, agc_str,
+    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, AEC: %s, NS: %s, AGC: %s, feed: %d, fetch: %d",
+             detector, codec_->input_reference() ? "on" : "off", ns_str, agc_str,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

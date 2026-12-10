@@ -7,6 +7,7 @@
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "ota_assets_policy.h"
 #include "settings.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
@@ -471,7 +472,8 @@ void Application::CheckAssetsVersion() {
         settings.EraseKey("download_url");
 
         char message[256];
-        snprintf(message, sizeof(message), Lang::Strings::FOUND_NEW_ASSETS, download_url.c_str());
+        std::string redacted_url = RedactUrlForLog(download_url);
+        snprintf(message, sizeof(message), Lang::Strings::FOUND_NEW_ASSETS, redacted_url.c_str());
         Alert(Lang::Strings::LOADING_ASSETS, message, "cloud_download", Lang::Sounds::OGG_UPGRADE);
 
         // Wait for the audio service to be idle for 3 seconds
@@ -567,6 +569,14 @@ void Application::CheckNewVersion() {
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
+
+        if (ota_->HasNewAssets() && Assets::GetInstance().partition_valid()) {
+            if (UpgradeAssets(ota_->GetAssetsUrl(), ota_->GetAssetsSha256())) {
+                return;  // Rebooted after updating assets partition
+            }
+            // If assets download failed, continue normal boot without reboot-looping
+        }
+
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
             // Exit the loop if done checking new version
             break;
@@ -1436,7 +1446,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         ESP_LOGI(TAG, "Closing audio channel before firmware upgrade");
         protocol_->CloseAudioChannel();
     }
-    ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
+    ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", RedactUrlForLog(upgrade_url).c_str());
 
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
           Lang::Sounds::OGG_UPGRADE);
@@ -1477,6 +1487,57 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         Reboot();
         return true;
     }
+}
+
+bool Application::UpgradeAssets(const std::string& url, const std::string& sha256) {
+    auto& assets = Assets::GetInstance();
+    if (!assets.partition_valid()) {
+        ESP_LOGW(TAG, "Assets partition is disabled, skipping OTA assets update");
+        return false;
+    }
+
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+
+    ESP_LOGI(TAG, "Starting wireless assets update from %s (sha256=%.12s...)",
+             RedactUrlForLog(url).c_str(), sha256.c_str());
+    Alert(Lang::Strings::LOADING_ASSETS, Lang::Strings::PLEASE_WAIT, "cloud_download",
+          Lang::Sounds::OGG_UPGRADE);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    SetDeviceState(kDeviceStateUpgrading);
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
+
+    bool success = assets.Download(url, [this, display](int progress, size_t speed) {
+        char buffer[32];
+        snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress,
+                 static_cast<unsigned int>(speed / 1024));
+        Schedule([display, message = std::string(buffer)]() {
+            display->SetChatMessage("system", message.c_str());
+        });
+    });
+
+    if (!success) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        Alert(Lang::Strings::ERROR, Lang::Strings::DOWNLOAD_ASSETS_FAILED, "cancel",
+              Lang::Sounds::OGG_EXCLAMATION);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        SetDeviceState(kDeviceStateActivating);
+        return false;
+    }
+
+    {
+        Settings settings("assets", true);
+        settings.SetString("ota_sha256", sha256);
+    }
+
+    ESP_LOGI(TAG, "Wireless assets update successful (sha256=%.12s...), rebooting...",
+             sha256.c_str());
+    display->SetChatMessage("system", "Assets updated, rebooting...");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    Reboot();
+    return true;
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
