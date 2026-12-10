@@ -303,10 +303,31 @@ static void TestParseOtaAssetsJson() {
 }
 #endif
 
+static void TestSelfHealAntiLoopAndNvsKeys() {
+    assert(std::string_view(kAssetsNvsNamespace).size() <= 15);
+    assert(std::string_view(kAssetsNvsDownloadUrlKey).size() <= 15);
+    assert(std::string_view(kAssetsNvsPendingSha256Key).size() <= 15);
+    assert(std::string_view(kAssetsNvsOtaSha256Key).size() <= 15);
+
+    // Corrupt partition (partition_valid == false) must report empty local SHA-256
+    // so the OTA server re-delivers assets even when NVS holds a previous ota_sha256.
+    assert(EffectiveLocalAssetsSha256(false, "85e7bb02") == "");
+    assert(EffectiveLocalAssetsSha256(true, "85e7bb02") == "85e7bb02");
+
+    // Self-heal when has_partition==true even if partition_valid==false.
+    assert(ShouldQueueOtaAssetsUpdate(true, true, false));
+    // Anti-reboot-loop: if download already failed on this boot, do not re-queue.
+    assert(!ShouldQueueOtaAssetsUpdate(true, true, true));
+    // No assets partition or no update -> never queue.
+    assert(!ShouldQueueOtaAssetsUpdate(false, true, false));
+    assert(!ShouldQueueOtaAssetsUpdate(true, false, false));
+}
+
 int main() {
     TestUrlRedaction();
     TestEvaluateOtaAssetsUpdate();
     TestParseOtaAssetsJson();
+    TestSelfHealAntiLoopAndNvsKeys();
     std::printf("OtaAssetsPolicy host tests passed!\n");
     return 0;
 }
@@ -447,6 +468,41 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertIn("multinet_ == nullptr", custom_ww)
         self.assertIn("multinet_model_data_ == nullptr", custom_ww)
 
+        # Two-phase wireless assets OTA & corrupt-partition self-heal invariants:
+        # UpgradeAssets must NEVER call assets.Download() after assets.Apply().
+        app_src = (MAIN_DIR / "application.cc").read_text(encoding="utf-8")
+        upgrade_assets_fn = re.search(
+            r"bool Application::UpgradeAssets\(.*?\n\}\n",
+            app_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(upgrade_assets_fn)
+        upgrade_code_only = re.sub(r"//.*", "", upgrade_assets_fn.group(0))
+        self.assertNotIn("assets.Download(", upgrade_code_only)
+        self.assertIn("kAssetsNvsDownloadUrlKey", upgrade_assets_fn.group(0))
+        self.assertIn("kAssetsNvsPendingSha256Key", upgrade_assets_fn.group(0))
+        self.assertIn("Reboot()", upgrade_assets_fn.group(0))
+
+        check_assets_fn = re.search(
+            r"void Application::CheckAssetsVersion\(.*?\n\}\n",
+            app_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(check_assets_fn)
+        self.assertIn("!assets.has_partition()", check_assets_fn.group(0))
+        self.assertIn("if (assets.partition_valid())", check_assets_fn.group(0))
+        self.assertIn("EraseKey(kAssetsNvsDownloadUrlKey)", check_assets_fn.group(0))
+        self.assertIn("EraseKey(kAssetsNvsPendingSha256Key)", check_assets_fn.group(0))
+        self.assertIn("assets_download_failed_this_boot_ = true", check_assets_fn.group(0))
+
+        assets_h = (MAIN_DIR / "assets.h").read_text(encoding="utf-8")
+        self.assertIn("bool has_partition() const", assets_h)
+        self.assertIn("http->SetTimeout(30000)", assets_src)
+
+        settings_cc = (MAIN_DIR / "settings.cc").read_text(encoding="utf-8")
+        erase_fn = re.search(r"void Settings::EraseKey\(.*?\n\}\n", settings_cc, re.DOTALL)
+        self.assertIsNotNone(erase_fn)
+        self.assertIn("dirty_ = true;", erase_fn.group(0))
 
 if __name__ == "__main__":
     unittest.main()

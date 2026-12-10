@@ -497,6 +497,7 @@ bool Assets::Download(std::string url,
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
+    http->SetTimeout(30000);
 
     if (auto opened = http->Open("GET", url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());

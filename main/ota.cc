@@ -1,4 +1,5 @@
 #include "ota.h"
+#include "assets.h"
 #include "assets/lang_config.h"
 #include "ota_assets_policy.h"
 #include "settings.h"
@@ -70,8 +71,10 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     http->SetHeader("Accept-Language", Lang::CODE);
     http->SetHeader("Content-Type", "application/json");
     {
-        Settings assets_settings("assets", false);
-        std::string assets_sha256 = assets_settings.GetString("ota_sha256");
+        Settings assets_settings(kAssetsNvsNamespace, false);
+        std::string stored_sha256 = assets_settings.GetString(kAssetsNvsOtaSha256Key);
+        std::string assets_sha256 =
+            EffectiveLocalAssetsSha256(Assets::GetInstance().partition_valid(), stored_sha256);
         if (!assets_sha256.empty()) {
             http->SetHeader("X-Assets-Sha256", assets_sha256);
         }
@@ -256,8 +259,10 @@ NetworkResult<> Ota::CheckVersion() {
     assets_url_.clear();
     assets_sha256_.clear();
     {
-        Settings assets_settings("assets", false);
-        std::string local_sha256 = assets_settings.GetString("ota_sha256");
+        Settings assets_settings(kAssetsNvsNamespace, false);
+        std::string stored_sha256 = assets_settings.GetString(kAssetsNvsOtaSha256Key);
+        std::string local_sha256 =
+            EffectiveLocalAssetsSha256(Assets::GetInstance().partition_valid(), stored_sha256);
         OtaAssetsUpdate assets_update = ParseOtaAssetsResponse(root, local_sha256);
         if (assets_update.has_update) {
             has_new_assets_ = true;

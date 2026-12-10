@@ -459,18 +459,29 @@ void Application::CheckAssetsVersion() {
     auto display = board.GetDisplay();
     auto& assets = Assets::GetInstance();
 
-    if (!assets.partition_valid()) {
+    if (!assets.has_partition()) {
         ESP_LOGW(TAG, "Assets partition is disabled for board %s", BOARD_NAME);
         return;
     }
 
-    Settings settings("assets", true);
-    // Check if there is a new assets need to be downloaded
-    std::string download_url = settings.GetString("download_url");
+    // Read and immediately erase queued download keys before starting Download(),
+    // committing NVS via ~Settings() so any power loss or download error cannot
+    // cause an infinite reboot/download loop.
+    std::string download_url;
+    std::string pending_sha256;
+    {
+        Settings settings(kAssetsNvsNamespace, true);
+        download_url = settings.GetString(kAssetsNvsDownloadUrlKey);
+        pending_sha256 = settings.GetString(kAssetsNvsPendingSha256Key);
+        if (!download_url.empty()) {
+            settings.EraseKey(kAssetsNvsDownloadUrlKey);
+        }
+        if (!pending_sha256.empty()) {
+            settings.EraseKey(kAssetsNvsPendingSha256Key);
+        }
+    }
 
     if (!download_url.empty()) {
-        settings.EraseKey("download_url");
-
         char message[256];
         std::string redacted_url = RedactUrlForLog(download_url);
         snprintf(message, sizeof(message), Lang::Strings::FOUND_NEW_ASSETS, redacted_url.c_str());
@@ -482,10 +493,13 @@ void Application::CheckAssetsVersion() {
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
 
+        // Safe: assets.Apply() has not run yet, so neither LVGL nor AudioService
+        // holds pointers into the flash mmap region that Download() unmaps.
         bool success =
             assets.Download(download_url, [this, display](int progress, size_t speed) -> void {
                 char buffer[32];
-                snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress, speed / 1024);
+                snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress,
+                         static_cast<unsigned int>(speed / 1024));
                 Schedule([display, message = std::string(buffer)]() {
                     display->SetChatMessage("system", message.c_str());
                 });
@@ -495,18 +509,32 @@ void Application::CheckAssetsVersion() {
         vTaskDelay(pdMS_TO_TICKS(1000));
 
         if (!success) {
+            assets_download_failed_this_boot_ = true;
             Alert(Lang::Strings::ERROR, Lang::Strings::DOWNLOAD_ASSETS_FAILED, "cancel",
                   Lang::Sounds::OGG_EXCLAMATION);
             vTaskDelay(pdMS_TO_TICKS(2000));
             SetDeviceState(kDeviceStateActivating);
             return;
         }
+
+        if (!pending_sha256.empty()) {
+            Settings settings(kAssetsNvsNamespace, true);
+            settings.SetString(kAssetsNvsOtaSha256Key, pending_sha256);
+            ESP_LOGI(TAG, "Committed OTA assets sha256=%.12s...", pending_sha256.c_str());
+        }
+        SetDeviceState(kDeviceStateActivating);
     }
 
-    // Apply assets
-    assets.Apply();
-    display->SetChatMessage("system", "");
-    display->SetEmotion("robot_2");
+    // Only apply assets when the partition passed checksum verification; if a
+    // prior download was interrupted, leave LVGL on built-in font so
+    // CheckNewVersion() can self-heal by queueing a fresh wireless download.
+    if (assets.partition_valid()) {
+        assets.Apply();
+        display->SetChatMessage("system", "");
+        display->SetEmotion("robot_2");
+    } else {
+        ESP_LOGW(TAG, "Assets partition checksum invalid; awaiting wireless OTA self-heal");
+    }
 }
 
 void Application::CheckNewVersion() {
@@ -570,11 +598,11 @@ void Application::CheckNewVersion() {
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
 
-        if (ota_->HasNewAssets() && Assets::GetInstance().partition_valid()) {
+        if (ShouldQueueOtaAssetsUpdate(Assets::GetInstance().has_partition(), ota_->HasNewAssets(),
+                                       assets_download_failed_this_boot_)) {
             if (UpgradeAssets(ota_->GetAssetsUrl(), ota_->GetAssetsSha256())) {
-                return;  // Rebooted after updating assets partition
+                return;  // Rebooted into pre-Apply() download phase
             }
-            // If assets download failed, continue normal boot without reboot-looping
         }
 
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
@@ -1491,50 +1519,29 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 
 bool Application::UpgradeAssets(const std::string& url, const std::string& sha256) {
     auto& assets = Assets::GetInstance();
-    if (!assets.partition_valid()) {
-        ESP_LOGW(TAG, "Assets partition is disabled, skipping OTA assets update");
+    if (!assets.has_partition() || url.empty()) {
+        ESP_LOGW(TAG, "Assets partition unavailable or empty URL, skipping OTA assets update");
         return false;
     }
 
-    auto& board = Board::GetInstance();
-    auto display = board.GetDisplay();
+    // Two-phase wireless assets update: never call assets.Download() after
+    // assets.Apply() has already handed flash-mmap font/emoji pointers to LVGL.
+    // Queue the URL + pending SHA-256 in NVS and reboot so CheckAssetsVersion()
+    // downloads and validates the partition cleanly before Apply() runs.
+    {
+        Settings settings(kAssetsNvsNamespace, true);
+        settings.SetString(kAssetsNvsDownloadUrlKey, url);
+        if (!sha256.empty()) {
+            settings.SetString(kAssetsNvsPendingSha256Key, sha256);
+        } else {
+            settings.EraseKey(kAssetsNvsPendingSha256Key);
+        }
+    }
 
-    ESP_LOGI(TAG, "Starting wireless assets update from %s (sha256=%.12s...)",
+    ESP_LOGI(TAG, "Queued wireless assets update from %s (sha256=%.12s...), rebooting...",
              RedactUrlForLog(url).c_str(), sha256.c_str());
     Alert(Lang::Strings::LOADING_ASSETS, Lang::Strings::PLEASE_WAIT, "cloud_download",
           Lang::Sounds::OGG_UPGRADE);
-    vTaskDelay(pdMS_TO_TICKS(2000));
-
-    SetDeviceState(kDeviceStateUpgrading);
-    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    display->SetChatMessage("system", Lang::Strings::PLEASE_WAIT);
-
-    bool success = assets.Download(url, [this, display](int progress, size_t speed) {
-        char buffer[32];
-        snprintf(buffer, sizeof(buffer), "%d%% %uKB/s", progress,
-                 static_cast<unsigned int>(speed / 1024));
-        Schedule([display, message = std::string(buffer)]() {
-            display->SetChatMessage("system", message.c_str());
-        });
-    });
-
-    if (!success) {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Alert(Lang::Strings::ERROR, Lang::Strings::DOWNLOAD_ASSETS_FAILED, "cancel",
-              Lang::Sounds::OGG_EXCLAMATION);
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        SetDeviceState(kDeviceStateActivating);
-        return false;
-    }
-
-    {
-        Settings settings("assets", true);
-        settings.SetString("ota_sha256", sha256);
-    }
-
-    ESP_LOGI(TAG, "Wireless assets update successful (sha256=%.12s...), rebooting...",
-             sha256.c_str());
-    display->SetChatMessage("system", "Assets updated, rebooting...");
     vTaskDelay(pdMS_TO_TICKS(1000));
     Reboot();
     return true;

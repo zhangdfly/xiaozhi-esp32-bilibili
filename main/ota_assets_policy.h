@@ -7,6 +7,17 @@
 #include <string>
 #include <string_view>
 
+// ESP-IDF NVS keys must be at most 15 bytes (excluding NUL terminator).
+inline constexpr char kAssetsNvsNamespace[] = "assets";
+inline constexpr char kAssetsNvsDownloadUrlKey[] = "download_url";
+inline constexpr char kAssetsNvsPendingSha256Key[] = "pending_sha256";
+inline constexpr char kAssetsNvsOtaSha256Key[] = "ota_sha256";
+
+static_assert(std::string_view(kAssetsNvsNamespace).size() <= 15);
+static_assert(std::string_view(kAssetsNvsDownloadUrlKey).size() <= 15);
+static_assert(std::string_view(kAssetsNvsPendingSha256Key).size() <= 15);
+static_assert(std::string_view(kAssetsNvsOtaSha256Key).size() <= 15);
+
 struct OtaAssetsUpdate {
     bool has_update = false;
     std::string url;
@@ -48,6 +59,25 @@ inline std::string NormalizeLowerHex(std::string_view value) {
 inline bool IsValidHttpUrl(std::string_view url) {
     return (url.starts_with("https://") && url.size() > 8) ||
            (url.starts_with("http://") && url.size() > 7);
+}
+
+// If the assets partition checksum is currently invalid (e.g. interrupted prior
+// flash), report empty local SHA-256 so the OTA server re-delivers assets to
+// self-heal the partition even if NVS still holds an older ota_sha256.
+inline std::string EffectiveLocalAssetsSha256(bool partition_valid,
+                                              std::string_view stored_sha256) {
+    if (!partition_valid) {
+        return {};
+    }
+    return std::string(stored_sha256);
+}
+
+// Queue a two-phase pre-Apply() assets download whenever the flash partition
+// exists (even if currently corrupt/invalid) and this boot has not already
+// failed an assets download (prevents infinite reboot loops).
+inline bool ShouldQueueOtaAssetsUpdate(bool has_partition, bool has_new_assets,
+                                       bool download_failed_this_boot) {
+    return has_partition && has_new_assets && !download_failed_this_boot;
 }
 
 inline OtaAssetsUpdate EvaluateOtaAssetsUpdate(std::string_view url, std::string_view remote_sha256,
