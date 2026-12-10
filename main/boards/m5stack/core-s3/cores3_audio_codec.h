@@ -1,6 +1,7 @@
-#ifndef _BOX_AUDIO_CODEC_H
-#define _BOX_AUDIO_CODEC_H
+#ifndef _CORES3_AUDIO_CODEC_H
+#define _CORES3_AUDIO_CODEC_H
 
+#include <driver/i2c_master.h>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
 
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "audio_codec.h"
+#include "software_aec_diag.h"
 #include "software_aec_ref.h"
 
 class CoreS3AudioCodec : public AudioCodec {
@@ -23,6 +25,7 @@ private:
     esp_codec_dev_handle_t input_dev_ = nullptr;
     std::mutex input_mutex_;
     SoftwareAecRef aec_ref_;
+    SoftwareAecDiag aec_diag_;
     std::vector<int16_t> mic_read_buf_;
     std::vector<int16_t> ref_read_buf_;
 
@@ -44,6 +47,14 @@ public:
     virtual void SetInputGain(float gain) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
+    virtual void ObserveAfeOutput(const int16_t* samples, size_t count) override;
+    virtual void UpdateAfeDiagState(bool aec_enabled, bool wakenet_enabled,
+                                    const char* afe_mode) override;
+
+    void SetSoftwareAecDelayMs(int delay_ms);
+    int GetSoftwareAecDelayMs() const;
+    SoftwareAecRef::Stats GetAecRefStats() const;
+    SoftwareAecDiag::Snapshot GetAecDiagSnapshot() const;
 };
 
-#endif  // _BOX_AUDIO_CODEC_H
+#endif  // _CORES3_AUDIO_CODEC_H

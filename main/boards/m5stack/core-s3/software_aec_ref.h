@@ -13,15 +13,25 @@
 //
 // Design properties:
 // - Fixed-capacity ring buffer (zero dynamic allocation on real-time audio paths).
-// - On idle->active transition, pre-fills startup_delay_samples zeros to align
-//   the digital TX reference with CoreS3 I2S TX/RX DMA + acoustic latency so
-//   the echo sits inside ESP-SR FD-AEC's causal adaptive filter window.
+// - Default startup_delay_samples = 0 keeps the digital reference strictly
+//   causal (mic echo arrives ~10-25 ms after Write() via I2S TX/RX DMA and
+//   acoustic propagation, squarely inside ESP-SR AEC's 128 ms causal window).
+//   Optional positive startup_delay_samples can still be tuned via Kconfig/MCP.
 // - On underrun / playback stop, fills output with zeros (never replays stale
 //   samples) and re-arms startup delay only after idle_rearm_samples of silence
 //   so tiny mid-stream jitter never introduces phase shifts.
 // - On overflow (> capacity_samples), drops the oldest samples to cap latency.
 class SoftwareAecRef {
 public:
+    struct Stats {
+        size_t buffered_samples = 0;
+        size_t capacity_samples = 0;
+        size_t startup_delay_samples = 0;
+        uint32_t overflow_count = 0;
+        uint32_t underrun_count = 0;
+        bool is_idle = true;
+    };
+
     SoftwareAecRef(size_t capacity_samples, size_t startup_delay_samples, size_t idle_rearm_samples)
         : capacity_(std::max<size_t>(1, capacity_samples)),
           startup_delay_samples_(std::min(startup_delay_samples, capacity_)),
@@ -30,6 +40,16 @@ public:
 
     void Reset() {
         std::lock_guard<std::mutex> lock(mutex_);
+        read_pos_ = 0;
+        write_pos_ = 0;
+        count_ = 0;
+        idle_ = true;
+        empty_run_samples_ = 0;
+    }
+
+    void SetStartupDelaySamples(size_t startup_delay_samples) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        startup_delay_samples_ = std::min(startup_delay_samples, capacity_);
         read_pos_ = 0;
         write_pos_ = 0;
         count_ = 0;
@@ -72,6 +92,9 @@ public:
             const size_t missing = count - available;
             std::memset(out + available, 0, missing * sizeof(int16_t));
             if (!idle_) {
+                if (available > 0 || empty_run_samples_ == 0) {
+                    ++underrun_count_;
+                }
                 empty_run_samples_ += missing;
                 if (empty_run_samples_ >= idle_rearm_samples_) {
                     idle_ = true;
@@ -91,7 +114,23 @@ public:
     }
 
     size_t capacity() const { return capacity_; }
-    size_t startup_delay_samples() const { return startup_delay_samples_; }
+
+    size_t startup_delay_samples() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return startup_delay_samples_;
+    }
+
+    Stats GetStats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return Stats{
+            .buffered_samples = count_,
+            .capacity_samples = capacity_,
+            .startup_delay_samples = startup_delay_samples_,
+            .overflow_count = overflow_count_,
+            .underrun_count = underrun_count_,
+            .is_idle = idle_,
+        };
+    }
 
     static void InterleaveMicAndRef(const int16_t* mic, const int16_t* ref, int16_t* out_mr,
                                     size_t frames) {
@@ -109,6 +148,9 @@ private:
         const size_t actual = std::min(drop_count, count_);
         read_pos_ = (read_pos_ + actual) % capacity_;
         count_ -= actual;
+        if (actual > 0) {
+            ++overflow_count_;
+        }
     }
 
     void PushZerosLocked(size_t zeros) {
@@ -116,6 +158,9 @@ private:
             return;
         }
         if (zeros >= capacity_) {
+            if (count_ > 0) {
+                ++overflow_count_;
+            }
             std::fill(ring_.begin(), ring_.end(), 0);
             read_pos_ = 0;
             write_pos_ = 0;
@@ -136,6 +181,9 @@ private:
 
     void PushSamplesLocked(const int16_t* data, size_t count) {
         if (count >= capacity_) {
+            if (count > capacity_ || count_ > 0) {
+                ++overflow_count_;
+            }
             // Keep only the most recent capacity_ samples.
             const int16_t* tail = data + (count - capacity_);
             std::memcpy(ring_.data(), tail, capacity_ * sizeof(int16_t));
@@ -164,6 +212,8 @@ private:
     size_t read_pos_ = 0;
     size_t write_pos_ = 0;
     size_t count_ = 0;
+    uint32_t overflow_count_ = 0;
+    uint32_t underrun_count_ = 0;
     bool idle_ = true;
     size_t empty_run_samples_ = 0;
 };

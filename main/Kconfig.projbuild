@@ -1035,6 +1035,44 @@ config AFE_WAKENET_THRESHOLD_PERCENT
         ESP-SR 2.4.6 overwrites wakenet_mode to DET_MODE_90 on 1-mic pipelines,
         so set_wakenet_threshold is the effective sensitivity control.
 
+choice AFE_AEC_MODE
+    prompt "AFE AEC Mode"
+    depends on USE_AUDIO_PROCESSOR
+    default AFE_AEC_MODE_FD_LOW_COST if USE_DEVICE_AEC
+    default AFE_AEC_MODE_SR_LOW_COST
+    help
+        Select the ESP-SR AFE/AEC operating mode when an input reference channel
+        is available.
+        - SR Low Cost (AFE_TYPE_SR + AEC_MODE_SR_LOW_COST, NLP_OFF): runs linear
+          adaptive echo cancellation only, preserving near-end wake-word speech
+          for hands-free WakeNet barge-in during music or TTS playback.
+        - FD Low Cost (AFE_TYPE_FD + AEC_MODE_FD_LOW_COST, NLP_ON): adds
+          nonlinear post-processing (NLP) for full-duplex uplink voice streaming.
+
+    config AFE_AEC_MODE_SR_LOW_COST
+        bool "SR Low Cost (linear AEC only, NLP off - best for wake-word barge-in)"
+    config AFE_AEC_MODE_FD_LOW_COST
+        bool "FD Low Cost (linear AEC + NLP - for full-duplex device AEC)"
+endchoice
+
+config AFE_AEC_FILTER_LENGTH
+    int "AFE AEC adaptive filter length (blocks of 32 ms at 16 kHz)"
+    default 4
+    range 1 8
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Number of 32 ms FFT blocks in the ESP-SR AEC3 linear adaptive filter
+        (default 4 = 128 ms causal echo window at 16 kHz).
+
+config AFE_AEC_NLP_LEVEL
+    int "AFE FD-AEC NLP level (0=NORMAL, 1=AGGR, 2=VERYAGGR)"
+    default 0
+    range 0 2
+    depends on AFE_AEC_MODE_FD_LOW_COST
+    help
+        Nonlinear post-processing aggressiveness when FD-AEC is active
+        (0=AEC_NLP_LEVEL_NORMAL, 1=AEC_NLP_LEVEL_AGGR, 2=AEC_NLP_LEVEL_VERYAGGR).
+
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
     default n
@@ -1268,17 +1306,18 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
     config CORES3_SOFTWARE_AEC_REF_DELAY_MS
         int "CoreS3 software AEC TX-to-RX startup delay alignment (ms)"
         depends on CORES3_SOFTWARE_AEC
-        default 20
+        default 0
         range 0 80
         help
-            Leading silence pre-filled into the software AEC reference ring on
-            idle-to-playback transitions to align digital TX samples with CoreS3
-            I2S DMA (6 x 10 ms) + codec/acoustic echo delay inside FD-AEC's
-            causal adaptive filter window.
+            Optional leading silence pre-filled into the software AEC reference
+            ring on idle-to-playback transitions. Default 0 keeps the reference
+            strictly causal (mic echo arrives ~10-25 ms after Write() via shared
+            I2S TX/RX DMA and acoustic propagation, inside AEC's 128 ms window).
+            Also tunable at runtime via MCP self.audio_input.set_aec_delay.
 
     config CORES3_INPUT_GAIN_DB
         int "CoreS3 ES7210 Microphone Input Gain (dB)"
-        default 28 if CORES3_SOFTWARE_AEC
+        default 24 if CORES3_SOFTWARE_AEC
         default 35 if CORES3_CHILD_LISTENING_MODE
         default 30
         range 0 37

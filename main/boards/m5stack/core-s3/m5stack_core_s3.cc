@@ -327,6 +327,70 @@ private:
                 cJSON_AddNumberToObject(response, "gain_db", gain_db);
                 return ReturnValue(response);
             });
+
+        mcp_server.AddTool(
+            "self.audio_input.get_aec_diag",
+            "Get real-time CoreS3 software AEC diagnostics (mic/ref/AFE RMS, ADC peak/clipping, "
+            "ERLE dB, cross-correlation echo lag in ms, ring buffer stats, and AFE/WakeNet state).",
+            PropertyList(), [this](const PropertyList&) -> ToolResult {
+                auto* codec = GetCoreS3AudioCodec();
+                const auto d = codec->GetAecDiagSnapshot();
+                const auto r = codec->GetAecRefStats();
+                const int sr = codec->input_sample_rate();
+                const int buf_ms =
+                    sr > 0 ? static_cast<int>(r.buffered_samples * 1000 / static_cast<size_t>(sr))
+                           : 0;
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate AEC diag status");
+                }
+                cJSON_AddNumberToObject(response, "mic_rms", std::round(d.mic_rms * 10.0) / 10.0);
+                cJSON_AddNumberToObject(response, "mic_peak", d.mic_peak);
+                cJSON_AddNumberToObject(response, "clip_samples", d.clip_samples);
+                cJSON_AddNumberToObject(response, "ref_rms", std::round(d.ref_rms * 10.0) / 10.0);
+                cJSON_AddNumberToObject(response, "afe_out_rms",
+                                        std::round(d.afe_out_rms * 10.0) / 10.0);
+                cJSON_AddNumberToObject(response, "erle_db", std::round(d.erle_db * 10.0) / 10.0);
+                cJSON_AddNumberToObject(response, "est_lag_ms", d.est_lag_ms);
+                cJSON_AddNumberToObject(response, "corr_peak",
+                                        std::round(d.corr_peak * 1000.0) / 1000.0);
+                cJSON_AddNumberToObject(response, "ref_buffered_ms", buf_ms);
+                cJSON_AddNumberToObject(response, "ref_overflows", r.overflow_count);
+                cJSON_AddNumberToObject(response, "ref_underruns", r.underrun_count);
+                cJSON_AddNumberToObject(response, "startup_delay_ms",
+                                        codec->GetSoftwareAecDelayMs());
+                cJSON_AddNumberToObject(response, "input_gain_db",
+                                        static_cast<int>(std::lround(codec->input_gain())));
+                cJSON_AddNumberToObject(response, "output_volume", codec->output_volume());
+                cJSON_AddBoolToObject(response, "aec_enabled", d.aec_enabled);
+                cJSON_AddBoolToObject(response, "wakenet_enabled", d.wakenet_enabled);
+                cJSON_AddStringToObject(response, "afe_mode", d.afe_mode);
+                cJSON_AddBoolToObject(response, "active_playback", d.active_playback);
+                cJSON_AddNumberToObject(response, "active_windows", d.active_windows);
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_aec_delay",
+            "Set the CoreS3 software AEC playback reference startup delay in ms (0-80, persisted "
+            "in NVS, applied immediately). Default is 0 ms (strictly causal). Only adjust when "
+            "tuning echo cancellation based on est_lag_ms.",
+            PropertyList({Property("delay_ms", kPropertyTypeInteger, 0, 80)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                int delay_ms = properties["delay_ms"].value<int>();
+                auto* codec = GetCoreS3AudioCodec();
+                codec->SetSoftwareAecDelayMs(delay_ms);
+                Settings settings("audio", true);
+                settings.SetInt("aec_delay_ms", delay_ms);
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate AEC delay status");
+                }
+                cJSON_AddNumberToObject(response, "startup_delay_ms",
+                                        codec->GetSoftwareAecDelayMs());
+                cJSON_AddBoolToObject(response, "persisted", true);
+                return ReturnValue(response);
+            });
     }
 
     void PollTouchpad() {
@@ -495,13 +559,15 @@ public:
         GetBacklight()->RestoreBrightness();
     }
 
-    virtual AudioCodec* GetAudioCodec() override {
+    CoreS3AudioCodec* GetCoreS3AudioCodec() {
         static CoreS3AudioCodec audio_codec(
             i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_GPIO_MCLK,
             AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
             AUDIO_CODEC_AW88298_ADDR, AUDIO_CODEC_ES7210_ADDR, AUDIO_INPUT_REFERENCE);
         return &audio_codec;
     }
+
+    virtual AudioCodec* GetAudioCodec() override { return GetCoreS3AudioCodec(); }
 
     virtual Display* GetDisplay() override { return display_; }
 

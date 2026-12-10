@@ -13,12 +13,14 @@
 namespace {
 constexpr float kCoreS3MinInputGainDb = 0.0f;
 constexpr float kCoreS3MaxInputGainDb = 37.5f;
-constexpr size_t kSoftwareAecMaxBufferMs = 200;
+constexpr size_t kSoftwareAecMaxBufferMs = 320;
 constexpr size_t kSoftwareAecIdleRearmMs = 100;
+constexpr int kSoftwareAecMinDelayMs = 0;
+constexpr int kSoftwareAecMaxDelayMs = 80;
 #ifdef CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS
 constexpr size_t kSoftwareAecRefDelayMs = CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS;
 #else
-constexpr size_t kSoftwareAecRefDelayMs = 20;
+constexpr size_t kSoftwareAecRefDelayMs = 0;
 #endif
 }  // namespace
 
@@ -198,7 +200,44 @@ void CoreS3AudioCodec::Start() {
     if (saved_gain >= 0) {
         SetInputGain(static_cast<float>(saved_gain));
     }
-    ESP_LOGI(TAG, "CoreS3AudioCodec configured mic gain: %.1f dB", input_gain_);
+    int saved_delay = settings.GetInt("aec_delay_ms", -1);
+    if (saved_delay >= kSoftwareAecMinDelayMs && saved_delay <= kSoftwareAecMaxDelayMs) {
+        SetSoftwareAecDelayMs(saved_delay);
+    }
+    ESP_LOGI(TAG, "CoreS3AudioCodec configured mic gain: %.1f dB, sw_aec_delay: %d ms", input_gain_,
+             GetSoftwareAecDelayMs());
+}
+
+void CoreS3AudioCodec::ObserveAfeOutput(const int16_t* samples, size_t count) {
+    aec_diag_.ObserveAfeOutput(samples, count);
+}
+
+void CoreS3AudioCodec::UpdateAfeDiagState(bool aec_enabled, bool wakenet_enabled,
+                                          const char* afe_mode) {
+    aec_diag_.UpdateAfeState(aec_enabled, wakenet_enabled, afe_mode);
+}
+
+void CoreS3AudioCodec::SetSoftwareAecDelayMs(int delay_ms) {
+    const int clamped = std::clamp(delay_ms, kSoftwareAecMinDelayMs, kSoftwareAecMaxDelayMs);
+    const size_t delay_samples =
+        static_cast<size_t>(output_sample_rate_) * static_cast<size_t>(clamped) / 1000;
+    aec_ref_.SetStartupDelaySamples(delay_samples);
+    ESP_LOGI(TAG, "CoreS3 software AEC startup delay set to %d ms (%u samples)", clamped,
+             static_cast<unsigned>(delay_samples));
+}
+
+int CoreS3AudioCodec::GetSoftwareAecDelayMs() const {
+    if (output_sample_rate_ <= 0) {
+        return 0;
+    }
+    return static_cast<int>(aec_ref_.startup_delay_samples() * 1000 /
+                            static_cast<size_t>(output_sample_rate_));
+}
+
+SoftwareAecRef::Stats CoreS3AudioCodec::GetAecRefStats() const { return aec_ref_.GetStats(); }
+
+SoftwareAecDiag::Snapshot CoreS3AudioCodec::GetAecDiagSnapshot() const {
+    return aec_diag_.GetSnapshot();
 }
 
 void CoreS3AudioCodec::SetOutputVolume(int volume) {
@@ -237,12 +276,12 @@ void CoreS3AudioCodec::EnableInput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
             input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
-        ESP_LOGI(TAG, "CoreS3 mic input enabled, gain=%.1f dB, sw_aec=%s (delay=%u ms)",
+        ESP_LOGI(TAG, "CoreS3 mic input enabled, gain=%.1f dB, sw_aec=%s (delay=%d ms)",
                  input_gain_,
 #if CONFIG_CORES3_SOFTWARE_AEC
-                 input_reference_ ? "on" : "off", static_cast<unsigned>(kSoftwareAecRefDelayMs)
+                 input_reference_ ? "on" : "off", GetSoftwareAecDelayMs()
 #else
-                 "off", 0U
+                 "off", 0
 #endif
         );
     } else {
@@ -290,6 +329,24 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(
             esp_codec_dev_read(input_dev_, mic_read_buf_.data(), frames * sizeof(int16_t)));
         aec_ref_.PopReference(ref_read_buf_.data(), frames);
+        if (aec_diag_.ObserveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), frames,
+                                       input_sample_rate_)) {
+            const auto d = aec_diag_.GetSnapshot();
+            const auto r = aec_ref_.GetStats();
+            const int buf_ms = input_sample_rate_ > 0
+                                   ? static_cast<int>(r.buffered_samples * 1000 /
+                                                      static_cast<size_t>(input_sample_rate_))
+                                   : 0;
+            ESP_LOGI(TAG,
+                     "AEC diag: mic=%.0f peak=%u clip=%lu ref=%.0f out=%.0f erle=%.1fdB "
+                     "lag=%dms(r=%.2f) buf=%dms ovf=%lu und=%lu delay=%dms aec=%d wn=%d mode=%s",
+                     d.mic_rms, static_cast<unsigned>(d.mic_peak),
+                     static_cast<unsigned long>(d.clip_samples), d.ref_rms, d.afe_out_rms,
+                     d.erle_db, d.est_lag_ms, d.corr_peak, buf_ms,
+                     static_cast<unsigned long>(r.overflow_count),
+                     static_cast<unsigned long>(r.underrun_count), GetSoftwareAecDelayMs(),
+                     d.aec_enabled ? 1 : 0, d.wakenet_enabled ? 1 : 0, d.afe_mode);
+        }
         SoftwareAecRef::InterleaveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), dest,
                                             frames);
         return static_cast<int>(frames * 2);

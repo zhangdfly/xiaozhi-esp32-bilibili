@@ -142,16 +142,40 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
     char* vad_model_name =
         models_ == nullptr ? nullptr : esp_srmodel_filter(models_, ESP_VADN_PREFIX, nullptr);
+#if CONFIG_AFE_AEC_MODE_FD_LOW_COST
+    constexpr afe_type_t kAfeType = AFE_TYPE_FD;
+    constexpr aec_mode_t kAecMode = AEC_MODE_FD_LOW_COST;
+#if defined(CONFIG_AFE_AEC_NLP_LEVEL) && CONFIG_AFE_AEC_NLP_LEVEL == 2
+    constexpr aec_nlp_level_t kAecNlpLevel = AEC_NLP_LEVEL_VERYAGGR;
+    constexpr const char* kAfeAecModeName = "FD_LOW_COST(NLP_VERYAGGR)";
+#elif defined(CONFIG_AFE_AEC_NLP_LEVEL) && CONFIG_AFE_AEC_NLP_LEVEL == 1
+    constexpr aec_nlp_level_t kAecNlpLevel = AEC_NLP_LEVEL_AGGR;
+    constexpr const char* kAfeAecModeName = "FD_LOW_COST(NLP_AGGR)";
+#else
+    constexpr aec_nlp_level_t kAecNlpLevel = AEC_NLP_LEVEL_NORMAL;
+    constexpr const char* kAfeAecModeName = "FD_LOW_COST(NLP_NORMAL)";
+#endif
+#else
+    constexpr afe_type_t kAfeType = AFE_TYPE_SR;
+    constexpr aec_mode_t kAecMode = AEC_MODE_SR_LOW_COST;
+    constexpr aec_nlp_level_t kAecNlpLevel = AEC_NLP_LEVEL_NORMAL;
+    constexpr const char* kAfeAecModeName = "SR_LOW_COST(NLP_OFF)";
+#endif
+    afe_aec_mode_name_ = kAfeAecModeName;
+
     afe_config_t* afe_config =
-        afe_config_init(input_format.c_str(), models_, AFE_TYPE_FD, AFE_MODE_LOW_COST);
+        afe_config_init(input_format.c_str(), models_, kAfeType, AFE_MODE_LOW_COST);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         return false;
     }
 
     afe_config->aec_init = codec_->input_reference();
-    afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
-    afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    afe_config->aec_mode = kAecMode;
+#ifdef CONFIG_AFE_AEC_FILTER_LENGTH
+    afe_config->aec_filter_length = CONFIG_AFE_AEC_FILTER_LENGTH;
+#endif
+    afe_config->aec_nlp_level = kAecNlpLevel;
 #if CONFIG_AFE_ENABLE_WEBRTC_NS
     afe_config->ns_init = true;
     afe_config->ns_model_name = nullptr;
@@ -273,9 +297,18 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 #else
     const char* agc_str = "off";
 #endif
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, AEC: %s, NS: %s, AGC: %s, feed: %d, fetch: %d",
-             detector, codec_->input_reference() ? "on" : "off", ns_str, agc_str,
-             afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+    ESP_LOGI(TAG,
+             "Initialized AFE (%s), detector: %s, AEC: %s (len=%d), NS: %s, AGC: %s, feed: %d, "
+             "fetch: %d",
+             afe_aec_mode_name_, detector, codec_->input_reference() ? "on" : "off",
+#ifdef CONFIG_AFE_AEC_FILTER_LENGTH
+             CONFIG_AFE_AEC_FILTER_LENGTH,
+#else
+             4,
+#endif
+             ns_str, agc_str, afe_iface_->get_feed_chunksize(afe_data_),
+             afe_iface_->get_fetch_chunksize(afe_data_));
+    codec_->UpdateAfeDiagState(false, false, afe_aec_mode_name_);
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -415,15 +448,17 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->disable_wakenet(afe_data_);
         }
     }
+    bool aec_active = false;
     if (codec_->input_reference()) {
-        const bool enable_aec = (bits & kWakeWordEnabled) ||
-                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (enable_aec) {
+        aec_active = (bits & kWakeWordEnabled) ||
+                     (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+        if (aec_active) {
             afe_iface_->enable_aec(afe_data_);
         } else {
             afe_iface_->disable_aec(afe_data_);
         }
     }
+    codec_->UpdateAfeDiagState(aec_active, (bits & kWakeWordEnabled) != 0, afe_aec_mode_name_);
 }
 
 void AfeAudioEngine::ApplyPendingReset() {
@@ -463,6 +498,10 @@ void AfeAudioEngine::ProcessingTask() {
                 ESP_LOGW(TAG, "AFE fetch failed: %d", result->ret_value);
             }
             continue;
+        }
+
+        if (result->data != nullptr && result->data_size > 0) {
+            codec_->ObserveAfeOutput(result->data, result->data_size / sizeof(int16_t));
         }
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
