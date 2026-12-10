@@ -56,7 +56,6 @@ private:
     enum class State {
         Idle,
         Resolving,
-        Buffering,
         Ready,
         Playing,
     };
@@ -82,6 +81,7 @@ private:
     State state_ = State::Idle;
     bool worker_started_ = false;
     bool prewarm_requested_ = false;
+    bool media_started_ = false;
     bool server_tts_seen_ = false;
     bool server_tts_active_ = false;
     bool waiting_for_server_audio_drain_ = false;
@@ -95,13 +95,13 @@ private:
     static void OutputTimerEntry(void* arg);
     static void RequestTimerEntry(void* arg);
     void WorkerTask();
-    void BeginBuffering(const std::shared_ptr<Request>& request,
+    void HandleResolved(const std::shared_ptr<Request>& request,
                         BilibiliAudioDescriptor descriptor);
-    void HandleBuffered(uint32_t generation);
+    void StartMediaPlayback(uint32_t generation, std::string playback_url);
     void HandleMediaFinished(uint32_t generation, std::string error);
     void FailRequest(const std::shared_ptr<Request>& request, std::string error);
     uint32_t AdvanceGeneration();
-    void ArmOutputTimerLocked(uint32_t generation);
+    bool ArmOutputTimerLocked(uint32_t generation);
     void CancelOutputTimerLocked();
     bool ArmRequestTimerLocked(uint32_t generation);
     void CancelRequestTimerLocked();
