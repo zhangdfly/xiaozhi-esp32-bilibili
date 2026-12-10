@@ -5,8 +5,10 @@
 #include <esp_codec_dev_defaults.h>
 
 #include <mutex>
+#include <vector>
 
 #include "audio_codec.h"
+#include "software_aec_ref.h"
 
 class CoreS3AudioCodec : public AudioCodec {
 private:
@@ -20,6 +22,9 @@ private:
     esp_codec_dev_handle_t output_dev_ = nullptr;
     esp_codec_dev_handle_t input_dev_ = nullptr;
     std::mutex input_mutex_;
+    SoftwareAecRef aec_ref_;
+    std::vector<int16_t> mic_read_buf_;
+    std::vector<int16_t> ref_read_buf_;
 
     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                               gpio_num_t din);

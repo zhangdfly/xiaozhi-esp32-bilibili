@@ -13,13 +13,22 @@
 namespace {
 constexpr float kCoreS3MinInputGainDb = 0.0f;
 constexpr float kCoreS3MaxInputGainDb = 37.5f;
+constexpr size_t kSoftwareAecMaxBufferMs = 200;
+constexpr size_t kSoftwareAecIdleRearmMs = 100;
+#ifdef CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS
+constexpr size_t kSoftwareAecRefDelayMs = CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS;
+#else
+constexpr size_t kSoftwareAecRefDelayMs = 20;
+#endif
 }  // namespace
 
 CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rate,
                                    int output_sample_rate, gpio_num_t mclk, gpio_num_t bclk,
                                    gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
-                                   uint8_t aw88298_addr, uint8_t es7210_addr,
-                                   bool input_reference) {
+                                   uint8_t aw88298_addr, uint8_t es7210_addr, bool input_reference)
+    : aec_ref_(static_cast<size_t>(output_sample_rate) * kSoftwareAecMaxBufferMs / 1000,
+               static_cast<size_t>(output_sample_rate) * kSoftwareAecRefDelayMs / 1000,
+               static_cast<size_t>(output_sample_rate) * kSoftwareAecIdleRearmMs / 1000) {
     duplex_ = true;                              // 是否双工
     input_reference_ = input_reference;          // 是否使用参考输入，实现回声消除
     input_channels_ = input_reference_ ? 2 : 1;  // 输入通道数
@@ -220,13 +229,22 @@ void CoreS3AudioCodec::EnableInput(bool enable) {
             .sample_rate = (uint32_t)output_sample_rate_,
             .mclk_multiple = 0,
         };
+#if !CONFIG_CORES3_SOFTWARE_AEC
         if (input_reference_) {
             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
         }
+#endif
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
             input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
-        ESP_LOGI(TAG, "CoreS3 mic input enabled, gain=%.1f dB", input_gain_);
+        ESP_LOGI(TAG, "CoreS3 mic input enabled, gain=%.1f dB, sw_aec=%s (delay=%u ms)",
+                 input_gain_,
+#if CONFIG_CORES3_SOFTWARE_AEC
+                 input_reference_ ? "on" : "off", static_cast<unsigned>(kSoftwareAecRefDelayMs)
+#else
+                 "off", 0U
+#endif
+        );
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
     }
@@ -250,20 +268,47 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
+        aec_ref_.Reset();
     }
     AudioCodec::EnableOutput(enable);
 }
 
 int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
-    if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+    if (!input_enabled_ || samples <= 0) {
+        return samples;
     }
+#if CONFIG_CORES3_SOFTWARE_AEC
+    if (input_reference_ && input_channels_ == 2) {
+        const size_t frames = static_cast<size_t>(samples) / 2;
+        if (frames == 0) {
+            return 0;
+        }
+        if (mic_read_buf_.size() < frames) {
+            mic_read_buf_.resize(frames);
+            ref_read_buf_.resize(frames);
+        }
+        ESP_ERROR_CHECK_WITHOUT_ABORT(
+            esp_codec_dev_read(input_dev_, mic_read_buf_.data(), frames * sizeof(int16_t)));
+        aec_ref_.PopReference(ref_read_buf_.data(), frames);
+        SoftwareAecRef::InterleaveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), dest,
+                                            frames);
+        return static_cast<int>(frames * 2);
+    }
+#endif
+    ESP_ERROR_CHECK_WITHOUT_ABORT(
+        esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
     return samples;
 }
 
 int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
+    if (output_enabled_ && samples > 0) {
+#if CONFIG_CORES3_SOFTWARE_AEC
+        if (input_reference_) {
+            // Push before blocking DMA write so reference stays strictly causal
+            // for both 20 ms Bilibili frames and 60 ms TTS frames.
+            aec_ref_.PushPlayback(data, static_cast<size_t>(samples));
+        }
+#endif
         ESP_ERROR_CHECK_WITHOUT_ABORT(
             esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
     }

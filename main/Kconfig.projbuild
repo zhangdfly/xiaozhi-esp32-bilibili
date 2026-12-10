@@ -1255,17 +1255,39 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
             Continuous single-finger hold duration in milliseconds required to
             trigger ToggleChatState() when touchscreen mode is long_press.
 
+    config CORES3_SOFTWARE_AEC
+        bool "Enable CoreS3 software digital AEC loopback reference"
+        default y
+        help
+            Feed a software-buffered 24 kHz mono speaker playback reference into
+            the AFE "MR" input alongside ES7210 MIC1 so ESP-SR FD-AEC cancels
+            speaker echo during Bilibili music playback and AI speech for
+            hands-free WakeNet9 voice barge-in (CoreS3 lacks a hardware loopback
+            wire to ES7210).
+
+    config CORES3_SOFTWARE_AEC_REF_DELAY_MS
+        int "CoreS3 software AEC TX-to-RX startup delay alignment (ms)"
+        depends on CORES3_SOFTWARE_AEC
+        default 20
+        range 0 80
+        help
+            Leading silence pre-filled into the software AEC reference ring on
+            idle-to-playback transitions to align digital TX samples with CoreS3
+            I2S DMA (6 x 10 ms) + codec/acoustic echo delay inside FD-AEC's
+            causal adaptive filter window.
+
     config CORES3_INPUT_GAIN_DB
         int "CoreS3 ES7210 Microphone Input Gain (dB)"
+        default 28 if CORES3_SOFTWARE_AEC
         default 35 if CORES3_CHILD_LISTENING_MODE
         default 30
         range 0 37
         help
             Default ES7210 MIC1 analog gain in dB (hardware steps: 0..30 dB in
             3 dB increments, 34.5 dB at 34..35, 36 dB at 36, 37.5 dB at 37).
-            35 selects the 34.5 dB hardware step (+4.5 dB over default 30 dB)
-            to improve soft child speech pickup while preserving headroom
-            against speaker bleed during Bilibili playback.
+            With software AEC enabled, 28 (hardware step 27 dB) prevents AW88298
+            speaker playback from clipping ES7210 so adaptive AEC converges
+            linearly; live tunable via MCP self.audio_input.set_gain.
 endmenu
 
 endmenu

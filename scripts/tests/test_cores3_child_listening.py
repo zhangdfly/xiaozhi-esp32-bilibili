@@ -334,6 +334,142 @@ int main() {
 """
 
 
+
+SOFTWARE_AEC_REF_TEST_DRIVER = r"""
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+#include "software_aec_ref.h"
+
+static void TestIdleZeroFillAndNoReplay() {
+    SoftwareAecRef ref(/*capacity=*/4800, /*startup_delay=*/480, /*idle_rearm=*/2400);
+    assert(ref.IsIdle());
+    assert(ref.BufferedSamples() == 0);
+
+    std::vector<int16_t> out(240, 1234);
+    ref.PopReference(out.data(), out.size());
+    for (int16_t s : out) {
+        assert(s == 0);
+    }
+    assert(ref.IsIdle());
+}
+
+static void TestStartupDelayAlignmentAndMidStreamJitter() {
+    // 24 kHz: capacity 4800 (200ms), startup delay 480 (20ms), idle rearm 2400 (100ms).
+    SoftwareAecRef ref(4800, 480, 2400);
+
+    std::vector<int16_t> frame1(240);
+    for (size_t i = 0; i < frame1.size(); ++i) {
+        frame1[i] = static_cast<int16_t>(100 + i);
+    }
+    ref.PushPlayback(frame1.data(), frame1.size());
+    assert(!ref.IsIdle());
+    assert(ref.BufferedSamples() == 480 + 240);
+
+    // First 480 popped samples must be startup alignment zeros.
+    std::vector<int16_t> out(480, 777);
+    ref.PopReference(out.data(), out.size());
+    for (int16_t s : out) {
+        assert(s == 0);
+    }
+
+    // Next 240 samples must match frame1 identically.
+    std::vector<int16_t> out2(240, 0);
+    ref.PopReference(out2.data(), out2.size());
+    for (size_t i = 0; i < 240; ++i) {
+        assert(out2[i] == static_cast<int16_t>(100 + i));
+    }
+    assert(ref.BufferedSamples() == 0);
+
+    // Brief mid-stream jitter underrun (240 samples = 10ms < 100ms): outputs zeros,
+    // NEVER replays frame1, and does NOT re-arm startup delay (prevents phase shift).
+    std::vector<int16_t> jitter(240, 999);
+    ref.PopReference(jitter.data(), jitter.size());
+    for (int16_t s : jitter) {
+        assert(s == 0);
+    }
+    assert(!ref.IsIdle());
+
+    // Next frame arrives immediately after brief jitter -> NO extra 480-sample delay inserted!
+    std::vector<int16_t> frame2(10, 555);
+    ref.PushPlayback(frame2.data(), frame2.size());
+    assert(ref.BufferedSamples() == 10);
+    std::vector<int16_t> out3(10, 0);
+    ref.PopReference(out3.data(), out3.size());
+    for (int16_t s : out3) {
+        assert(s == 555);
+    }
+
+    // Prolonged silence (>= 2400 samples = 100ms) re-arms idle startup delay cleanly.
+    std::vector<int16_t> silence(2400, 1);
+    ref.PopReference(silence.data(), silence.size());
+    for (int16_t s : silence) {
+        assert(s == 0);
+    }
+    assert(ref.IsIdle());
+
+    ref.PushPlayback(frame2.data(), frame2.size());
+    assert(ref.BufferedSamples() == 480 + 10);
+}
+
+static void TestOverflowDropsOldestAndResetClears() {
+    SoftwareAecRef ref(/*capacity=*/100, /*startup_delay=*/10, /*idle_rearm=*/50);
+    std::vector<int16_t> big(120);
+    for (int i = 0; i < 120; ++i) {
+        big[i] = static_cast<int16_t>(i + 1);
+    }
+    ref.PushPlayback(big.data(), big.size());
+    // Capacity is 100 -> oldest 20 samples dropped, keeping [21..120].
+    assert(ref.BufferedSamples() == 100);
+    std::vector<int16_t> out(100, 0);
+    ref.PopReference(out.data(), out.size());
+    for (int i = 0; i < 100; ++i) {
+        assert(out[i] == static_cast<int16_t>(i + 21));
+    }
+
+    // Push incremental overflow across wrap-around.
+    std::vector<int16_t> a(60, 11);
+    std::vector<int16_t> b(70, 22);
+    ref.PushPlayback(a.data(), a.size());
+    ref.PushPlayback(b.data(), b.size());
+    assert(ref.BufferedSamples() == 100);
+    ref.PopReference(out.data(), out.size());
+    for (int i = 0; i < 30; ++i) assert(out[i] == 11);
+    for (int i = 30; i < 100; ++i) assert(out[i] == 22);
+
+    // Reset clears buffer and re-arms startup delay.
+    ref.PushPlayback(a.data(), a.size());
+    assert(ref.BufferedSamples() > 0);
+    ref.Reset();
+    assert(ref.BufferedSamples() == 0);
+    assert(ref.IsIdle());
+    ref.PopReference(out.data(), 20);
+    for (int i = 0; i < 20; ++i) assert(out[i] == 0);
+}
+
+static void TestInterleaveMicAndRef() {
+    const int16_t mic[4] = {10, 20, -30, 40};
+    const int16_t ref[4] = {100, -200, 300, -400};
+    int16_t mr[8] = {};
+    SoftwareAecRef::InterleaveMicAndRef(mic, ref, mr, 4);
+    assert(mr[0] == 10 && mr[1] == 100);
+    assert(mr[2] == 20 && mr[3] == -200);
+    assert(mr[4] == -30 && mr[5] == 300);
+    assert(mr[6] == 40 && mr[7] == -400);
+}
+
+int main() {
+    TestIdleZeroFillAndNoReplay();
+    TestStartupDelayAlignmentAndMidStreamJitter();
+    TestOverflowDropsOldestAndResetClears();
+    TestInterleaveMicAndRef();
+    std::printf("SoftwareAecRef host tests passed!\n");
+    return 0;
+}
+"""
+
+
 class CoreS3ChildListeningTests(unittest.TestCase):
     def test_touch_guard_state_machine(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -369,6 +505,41 @@ class CoreS3ChildListeningTests(unittest.TestCase):
                 f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
             )
             self.assertIn("CoreS3TouchGuard host tests passed!", run_res.stdout)
+
+    def test_software_aec_ref(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "test_software_aec_ref.cc"
+            exe = Path(tmpdir) / "test_software_aec_ref"
+            src.write_text(SOFTWARE_AEC_REF_TEST_DRIVER, encoding="utf-8")
+
+            compile_res = subprocess.run(
+                [
+                    "g++",
+                    "-std=c++23",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{CORES3_DIR}",
+                    str(src),
+                    "-o",
+                    str(exe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"g++ failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+            )
+
+            run_res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+            )
+            self.assertIn("SoftwareAecRef host tests passed!", run_res.stdout)
 
     def test_ota_assets_policy(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -425,6 +596,8 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "config CORES3_TOUCH_CHAT_LONG_PRESS",
             "config CORES3_TOUCH_CHAT_DISABLED",
             "config CORES3_TOUCH_LONG_PRESS_MS",
+            "config CORES3_SOFTWARE_AEC",
+            "config CORES3_SOFTWARE_AEC_REF_DELAY_MS",
             "config CORES3_INPUT_GAIN_DB",
         ):
             self.assertIn(symbol, kconfig)
@@ -442,7 +615,17 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertNotIn("BOARD_TYPE_M5STACK_CORE_S3", aec_block.group(0))
 
         cores3_cfg = (CORES3_DIR / "config.h").read_text(encoding="utf-8")
+        self.assertIn("#if CONFIG_CORES3_SOFTWARE_AEC", cores3_cfg)
+        self.assertRegex(cores3_cfg, r"#define\s+AUDIO_INPUT_REFERENCE\s+true\b")
         self.assertRegex(cores3_cfg, r"#define\s+AUDIO_INPUT_REFERENCE\s+false\b")
+
+        codec_cc = (CORES3_DIR / "cores3_audio_codec.cc").read_text(encoding="utf-8")
+        # Software AEC must keep ES7210 strictly on MIC1 (never enable MIC2 channel_mask bit 1).
+        self.assertIn("#if !CONFIG_CORES3_SOFTWARE_AEC", codec_cc)
+        self.assertIn("aec_ref_.PushPlayback(", codec_cc)
+        self.assertIn("aec_ref_.PopReference(", codec_cc)
+        self.assertIn("SoftwareAecRef::InterleaveMicAndRef(", codec_cc)
+        self.assertIn("aec_ref_.Reset()", codec_cc)
 
         afe_src = (MAIN_DIR / "audio" / "engines" / "afe_audio_engine.cc").read_text(
             encoding="utf-8"
