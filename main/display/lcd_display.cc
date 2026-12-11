@@ -1130,6 +1130,9 @@ void LcdDisplay::ClearChatMessages() {
 #endif
 
 void LcdDisplay::SetEmotion(const char* emotion) {
+    if (emotion == nullptr) {
+        return;
+    }
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetEmotion('%s') called before SetupUI() - emotion will not be displayed!",
                  emotion);
@@ -1144,28 +1147,39 @@ void LcdDisplay::SetEmotion(const char* emotion) {
         return;
     }
 
-    auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
+    auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+    auto emoji_collection = lvgl_theme->emoji_collection();
     auto image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(emotion) : nullptr;
     if (image == nullptr) {
-        auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
         const char* utf8 = noto_emoji_get_utf8(emotion);
         const lv_font_t* emotion_font = lvgl_theme->emoji_font()->font();
         if (utf8 == nullptr) {
             utf8 = material_symbols_get_utf8(emotion);
             emotion_font = lvgl_theme->large_icon_font()->font();
         }
-        if (utf8 != nullptr && emoji_label_ != nullptr) {
-            DisplayLockGuard lock(this);
-            if (gif_controller_) {
-                gif_controller_->Stop();
-                gif_controller_.reset();
+        if (utf8 == nullptr && std::strcmp(emotion, "neutral") != 0) {
+            emotion = "neutral";
+            image =
+                emoji_collection != nullptr ? emoji_collection->GetEmojiImage("neutral") : nullptr;
+            if (image == nullptr) {
+                utf8 = noto_emoji_get_utf8("neutral");
+                emotion_font = lvgl_theme->emoji_font()->font();
             }
-            lv_obj_set_style_text_font(emoji_label_, emotion_font, 0);
-            lv_label_set_text(emoji_label_, utf8);
-            lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
         }
-        return;
+        if (image == nullptr) {
+            if (utf8 != nullptr && emoji_label_ != nullptr) {
+                DisplayLockGuard lock(this);
+                if (gif_controller_) {
+                    gif_controller_->Stop();
+                    gif_controller_.reset();
+                }
+                lv_obj_set_style_text_font(emoji_label_, emotion_font, 0);
+                lv_label_set_text(emoji_label_, utf8);
+                lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_remove_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+            }
+            return;
+        }
     }
 
     DisplayLockGuard lock(this);
