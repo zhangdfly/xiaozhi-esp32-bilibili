@@ -135,7 +135,7 @@ void Application::Initialize() {
             if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle) {
                 if (last_error_message_.empty()) {
                     board.GetDisplay()->ClearChatMessages();
-                    board.GetDisplay()->SetEmotion("neutral");
+                    board.GetDisplay()->SetEmotion("standby");
                 }
                 if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
                     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -903,7 +903,11 @@ void Application::DismissAlert() {
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(Lang::Strings::STANDBY);
-        display->SetEmotion("neutral");
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+        display->SetEmotion(bilibili_playback_.IsActive() ? "music" : "standby");
+#else
+        display->SetEmotion("standby");
+#endif
         display->SetChatMessage("system", "");
     }
 }
@@ -1187,12 +1191,12 @@ void Application::HandleStateChangedEvent() {
                 } else {
                     display->ClearChatMessages();  // Clear messages first
                     display->SetEmotion(
-                        "neutral");  // Then set emotion (wechat mode checks child count)
+                        "standby");  // Then set emotion (wechat mode checks child count)
                 }
 #else
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
+                    "standby");  // Then set emotion (wechat mode checks child count)
 #endif
             }
             audio_service_.EnableVoiceProcessing(false);
@@ -1352,7 +1356,7 @@ bool Application::StopBilibiliPlayback() {
         auto& board = Board::GetInstance();
         if (last_error_message_.empty()) {
             board.GetDisplay()->ClearChatMessages();
-            board.GetDisplay()->SetEmotion("neutral");
+            board.GetDisplay()->SetEmotion("standby");
         }
         if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
