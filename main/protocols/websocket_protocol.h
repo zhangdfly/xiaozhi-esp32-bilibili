@@ -19,6 +19,7 @@ public:
     bool OpenAudioChannel() override;
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
+    bool SupportsAmbientListen() const override { return true; }
 
 private:
     EventGroupHandle_t event_group_handle_;

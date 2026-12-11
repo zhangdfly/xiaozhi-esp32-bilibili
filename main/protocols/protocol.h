@@ -37,7 +37,8 @@ enum AbortReason { kAbortReasonNone, kAbortReasonWakeWordDetected };
 enum ListeningMode {
     kListeningModeAutoStop,
     kListeningModeManualStop,
-    kListeningModeRealtime  // 需要 AEC 支持
+    kListeningModeRealtime,  // 需要 AEC 支持
+    kListeningModeAmbient    // 待机本地 AFE VAD 静默采集与直达唤醒
 };
 
 class Protocol {
@@ -50,6 +51,8 @@ public:
 
     void OnIncomingAudio(std::function<void(std::unique_ptr<AudioStreamPacket> packet)> callback);
     void OnIncomingJson(std::function<void(const cJSON* root)> callback);
+    void OnAmbientMessage(
+        std::function<void(const std::string& action, const std::string& reason)> callback);
     void OnAudioChannelOpened(std::function<void()> callback);
     void OnAudioChannelClosed(std::function<void()> callback);
     void OnNetworkError(std::function<void(const std::string& message)> callback);
@@ -60,6 +63,7 @@ public:
     virtual bool OpenAudioChannel() = 0;
     virtual void CloseAudioChannel(bool send_goodbye = true) = 0;
     virtual bool IsAudioChannelOpened() const = 0;
+    virtual bool SupportsAmbientListen() const { return false; }
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
     virtual void SendWakeWordDetected(const std::string& wake_word);
     virtual void SendStartListening(ListeningMode mode);
@@ -67,8 +71,13 @@ public:
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
 
+    static const char* ListeningModeToString(ListeningMode mode);
+    static std::string BuildStartListeningMessage(const std::string& session_id,
+                                                  ListeningMode mode);
+
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;
+    std::function<void(const std::string& action, const std::string& reason)> on_ambient_message_;
     std::function<void(std::unique_ptr<AudioStreamPacket> packet)> on_incoming_audio_;
     std::function<void()> on_audio_channel_opened_;
     std::function<void()> on_audio_channel_closed_;
@@ -86,6 +95,7 @@ protected:
     virtual void SetError(const std::string& message);
     void SetError(const std::string& message, const std::string& detail);
     virtual bool IsTimeout() const;
+    void DispatchAmbientJson(const cJSON* root);
     static void AddTextFontCapabilities(cJSON* root);
 };
 

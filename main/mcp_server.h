@@ -68,6 +68,7 @@ private:
     PropertyType type_;
     std::variant<bool, int, std::string> value_;
     bool has_default_value_;
+    bool explicitly_set_ = false;
     std::optional<int> min_value_;  // 新增：整数最小值
     std::optional<int> max_value_;  // 新增：整数最大值
     std::optional<size_t> max_length_;
@@ -123,6 +124,7 @@ public:
     inline const std::string& name() const { return name_; }
     inline PropertyType type() const { return type_; }
     inline bool has_default_value() const { return has_default_value_; }
+    inline bool is_explicitly_set() const { return explicitly_set_; }
     inline bool has_range() const { return min_value_.has_value() && max_value_.has_value(); }
     inline int min_value() const { return min_value_.value_or(0); }
     inline int max_value() const { return max_value_.value_or(0); }
@@ -169,6 +171,7 @@ public:
             return std::unexpected(std::move(error));
         }
         value_ = value;
+        explicitly_set_ = true;
         return {};
     }
 

@@ -10,6 +10,7 @@
 #include <string>
 
 #include "application.h"
+#include "audio/ambient_listen_policy.h"
 #include "audio/engines/wake_threshold_policy.h"
 #include "axp2101.h"
 #include "config.h"
@@ -228,6 +229,29 @@ private:
                  static_cast<long>(touch_guard_.GetLongPressMs()));
     }
 
+    void InitializeAmbientMode() {
+        Settings settings("audio", false);
+        const std::string saved_mode = settings.GetString("ambient_mode", "off");
+        if (auto parsed = ParseAmbientMode(saved_mode);
+            parsed.has_value() && *parsed != AmbientMode::kOff) {
+            Application::GetInstance().SetAmbientMode(*parsed, 0);
+            ESP_LOGI(TAG, "Restored persisted ambient mode from NVS: %s",
+                     AmbientModeToString(*parsed));
+        }
+    }
+
+    static cJSON* BuildAmbientStatusJson(const AmbientStatus& status) {
+        cJSON* response = cJSON_CreateObject();
+        if (response == nullptr) {
+            return nullptr;
+        }
+        cJSON_AddStringToObject(response, "mode", AmbientModeToString(status.mode));
+        cJSON_AddBoolToObject(response, "active", status.active);
+        cJSON_AddNumberToObject(response, "remaining_minutes", status.remaining_minutes);
+        cJSON_AddBoolToObject(response, "monitoring_now", status.monitoring_now);
+        return response;
+    }
+
     cJSON* BuildTouchpadStatusJson() const {
         cJSON* response = cJSON_CreateObject();
         if (response == nullptr) {
@@ -373,6 +397,61 @@ private:
                 cJSON_AddNumberToObject(response, "threshold_percent", pct);
                 cJSON_AddBoolToObject(response, "auto_dual_threshold", pct == 0);
                 cJSON_AddBoolToObject(response, "persisted", true);
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool("self.audio_input.get_ambient_mode",
+                           "Get the CoreS3 unawakened local-VAD ambient listening mode "
+                           "(`off`, `capture_only`, or `ambient_wake`), active state, and "
+                           "remaining auto-off minutes (0 means off or continuous).",
+                           PropertyList(), [](const PropertyList&) -> ToolResult {
+                               const auto status = Application::GetInstance().GetAmbientStatus();
+                               cJSON* response = BuildAmbientStatusJson(status);
+                               if (response == nullptr) {
+                                   return std::unexpected("Failed to allocate ambient mode status");
+                               }
+                               return ReturnValue(response);
+                           });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_ambient_mode",
+            "Set the CoreS3 unawakened local-VAD ambient listening mode (`off`, `capture_only`, "
+            "or `ambient_wake`) with optional auto-off `duration_minutes` (0-480; 0 = continuous, "
+            "`capture_only` defaults to 60 minutes). Timed sessions are never permanently "
+            "persisted across reboots. Only adjust when an adult explicitly asks.",
+            PropertyList({Property("mode", kPropertyTypeString),
+                          Property("duration_minutes", kPropertyTypeInteger, 0, 0,
+                                   kAmbientMaxDurationMinutes)}),
+            [](const PropertyList& properties) -> ToolResult {
+                const auto& mode_str = properties["mode"].value<std::string>();
+                auto parsed_mode = ParseAmbientMode(mode_str);
+                if (!parsed_mode.has_value()) {
+                    return std::unexpected(
+                        "Invalid ambient mode: expected `off`, `capture_only`, or `ambient_wake`");
+                }
+                const auto& duration_prop = properties["duration_minutes"];
+                const int raw_duration = duration_prop.value<int>();
+                if (!IsValidAmbientDurationMinutes(raw_duration)) {
+                    return std::unexpected("duration_minutes must be between 0 and 480");
+                }
+                const int effective_duration = ResolveAmbientDurationMinutes(
+                    *parsed_mode, raw_duration, duration_prop.is_explicitly_set());
+
+                const auto status =
+                    Application::GetInstance().SetAmbientMode(*parsed_mode, effective_duration);
+                const bool persist =
+                    ShouldPersistAmbientModeToNvs(*parsed_mode, effective_duration);
+                {
+                    Settings settings("audio", true);
+                    settings.SetString("ambient_mode",
+                                       persist ? AmbientModeToString(*parsed_mode) : "off");
+                }
+
+                cJSON* response = BuildAmbientStatusJson(status);
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate ambient mode status");
+                }
+                cJSON_AddBoolToObject(response, "persisted", persist);
                 return ReturnValue(response);
             });
     }
@@ -538,6 +617,7 @@ public:
         InitializeIli9342Display();
         InitializeCamera();
         InitializeTouchGuard();
+        InitializeAmbientMode();
         InitializeFt6336TouchPad();
         InitializeTools();
         GetBacklight()->RestoreBrightness();

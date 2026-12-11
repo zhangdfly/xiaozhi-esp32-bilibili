@@ -1,4 +1,5 @@
 #include "protocol.h"
+#include "ambient_listen_policy.h"
 #include "assets.h"
 
 #include <esp_log.h>
@@ -25,6 +26,11 @@ void Protocol::AddTextFontCapabilities(cJSON* root) {
 
 void Protocol::OnIncomingJson(std::function<void(const cJSON* root)> callback) {
     on_incoming_json_ = callback;
+}
+
+void Protocol::OnAmbientMessage(
+    std::function<void(const std::string& action, const std::string& reason)> callback) {
+    on_ambient_message_ = std::move(callback);
 }
 
 void Protocol::OnIncomingAudio(
@@ -79,18 +85,42 @@ void Protocol::SendWakeWordDetected(const std::string& wake_word) {
     SendText(json);
 }
 
-void Protocol::SendStartListening(ListeningMode mode) {
-    std::string message = "{\"session_id\":\"" + session_id_ + "\"";
-    message += ",\"type\":\"listen\",\"state\":\"start\"";
-    if (mode == kListeningModeRealtime) {
-        message += ",\"mode\":\"realtime\"";
-    } else if (mode == kListeningModeAutoStop) {
-        message += ",\"mode\":\"auto\"";
-    } else {
-        message += ",\"mode\":\"manual\"";
+const char* Protocol::ListeningModeToString(ListeningMode mode) {
+    switch (mode) {
+        case kListeningModeRealtime:
+            return "realtime";
+        case kListeningModeAutoStop:
+            return "auto";
+        case kListeningModeAmbient:
+            return "ambient";
+        case kListeningModeManualStop:
+            return "manual";
     }
-    message += "}";
-    SendText(message);
+    return "manual";
+}
+
+std::string Protocol::BuildStartListeningMessage(const std::string& session_id,
+                                                 ListeningMode mode) {
+    return FormatStartListeningPayload(session_id, ListeningModeToString(mode));
+}
+
+void Protocol::SendStartListening(ListeningMode mode) {
+    SendText(BuildStartListeningMessage(session_id_, mode));
+}
+
+void Protocol::DispatchAmbientJson(const cJSON* root) {
+    if (on_ambient_message_ == nullptr || root == nullptr) {
+        return;
+    }
+    auto action_item = cJSON_GetObjectItem(root, "action");
+    auto reason_item = cJSON_GetObjectItem(root, "reason");
+    const std::string action = cJSON_IsString(action_item) && action_item->valuestring != nullptr
+                                   ? std::string(action_item->valuestring)
+                                   : std::string("ignore");
+    const std::string reason = cJSON_IsString(reason_item) && reason_item->valuestring != nullptr
+                                   ? std::string(reason_item->valuestring)
+                                   : std::string();
+    on_ambient_message_(action, reason);
 }
 
 void Protocol::SendStopListening() {

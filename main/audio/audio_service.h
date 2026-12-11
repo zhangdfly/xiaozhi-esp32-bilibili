@@ -19,6 +19,7 @@
 #include "esp_opus_dec.h"
 #include "esp_opus_enc.h"
 
+#include "ambient_listen_policy.h"
 #include "audio_codec.h"
 #include "audio_debugger.h"
 #include "audio_engine.h"
@@ -52,6 +53,7 @@
 #define AS_EVENT_AUDIO_TESTING_RUNNING (1 << 0)
 #define AS_EVENT_WAKE_WORD_RUNNING (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING (1 << 2)
+#define AS_EVENT_AMBIENT_MONITORING (1 << 3)
 #define AS_EVENT_AUDIO_INPUT_STOP_REQUEST (1 << 4)
 
 #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                  \
@@ -124,7 +126,7 @@ public:
     void EncodeWakeWord();
     std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
     const std::string& GetLastWakeWord() const;
-    bool IsVoiceDetected() const { return voice_detected_; }
+    bool IsVoiceDetected() const { return voice_detected_.load(std::memory_order_acquire); }
     bool IsIdle();
     bool IsPlaybackIdle();
     bool IsWakeWordRunning() const {
@@ -133,11 +135,17 @@ public:
     bool IsAudioProcessorRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
     }
+    bool IsAmbientMonitoringRunning() const {
+        return xEventGroupGetBits(event_group_) & AS_EVENT_AMBIENT_MONITORING;
+    }
     bool IsAfeWakeWord();
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();
     void EnableVoiceProcessing(bool enable);
+    void EnableAmbientMonitoring(bool enable);
+    void SetAmbientStreaming(bool enable, bool discard_send_queue = false);
+    void ClearSendQueue();
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
@@ -195,6 +203,8 @@ private:
         audio_testing_queue_;
     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+    AmbientPreRollRing ambient_preroll_ring_{kAmbientDefaultPreRollFrames};
+    FixedQueue<std::vector<int16_t>, kAmbientDefaultPreRollFrames> ambient_preroll_flush_queue_;
     bool decode_in_flight_ = false;
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
@@ -203,7 +213,9 @@ private:
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 
     bool audio_engine_initialized_ = false;
-    bool voice_detected_ = false;
+    std::atomic<bool> voice_detected_{false};
+    std::atomic<bool> ambient_monitoring_{false};
+    bool ambient_streaming_ = false;
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
 #else
@@ -219,6 +231,7 @@ private:
     void AudioInputTask();
     void AudioOutputTask();
     void OpusCodecTask();
+    void HandleEngineOutput(std::vector<int16_t>&& data);
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool InitializeAudioEngine();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
