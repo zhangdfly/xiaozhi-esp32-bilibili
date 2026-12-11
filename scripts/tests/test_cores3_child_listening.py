@@ -555,165 +555,6 @@ int main() {
 
 
 
-SOFTWARE_AEC_DIAG_TEST_DRIVER = r"""
-#include <cassert>
-#include <cmath>
-#include <cstdio>
-#include <string>
-#include <vector>
-
-#include "software_aec_diag.h"
-
-static void GenerateModulatedSignal(std::vector<int16_t>& buf, int sample_rate, int total_ms) {
-    const size_t total = static_cast<size_t>(sample_rate) * static_cast<size_t>(total_ms) / 1000;
-    buf.resize(total);
-    // Speech/music-like bursts with distinct amplitude envelope modulation so
-    // 1 kHz envelope cross-correlation has a sharp unique peak.
-    uint32_t rng = 0x12345678u;
-    const size_t spm = static_cast<size_t>(sample_rate / 1000);
-    for (int ms = 0; ms < total_ms; ++ms) {
-        // Pseudo-random syllable envelope changing every 20 ms.
-        if (ms % 20 == 0) {
-            rng = rng * 1664525u + 1013904223u;
-        }
-        const float env = ((rng >> 24) % 100 < 55) ? (0.25f + 0.75f * (((rng >> 16) & 0xFF) / 255.0f)) : 0.05f;
-        for (size_t k = 0; k < spm; ++k) {
-            const size_t idx = static_cast<size_t>(ms) * spm + k;
-            const float t = static_cast<float>(idx) / static_cast<float>(sample_rate);
-            const float carrier = std::sin(2.0f * 3.14159265f * 440.0f * t) +
-                                  0.5f * std::sin(2.0f * 3.14159265f * 1100.0f * t);
-            buf[idx] = static_cast<int16_t>(std::clamp(env * 8000.0f * carrier, -30000.0f, 30000.0f));
-        }
-    }
-}
-
-static void TestCausalInvertedEchoAndErle() {
-    constexpr int kSr = 24000;
-    constexpr int kSpMs = kSr / 1000;
-    constexpr int kTotalMs = 1300;
-    constexpr int kTrueLagMs = 15;  // M lags R by +15 ms (causal!)
-
-    std::vector<int16_t> ref_sig;
-    GenerateModulatedSignal(ref_sig, kSr, kTotalMs);
-    std::vector<int16_t> mic_sig(ref_sig.size(), 0);
-    const size_t lag_samples = static_cast<size_t>(kTrueLagMs * kSpMs);
-    for (size_t i = lag_samples; i < ref_sig.size(); ++i) {
-        // Polarity-inverted (-0.8x) echo to prove envelope correlation is phase/polarity invariant.
-        mic_sig[i] = static_cast<int16_t>(-0.8f * static_cast<float>(ref_sig[i - lag_samples]));
-    }
-    // Inject 3 clipped samples to verify peak & clip_samples tracking.
-    mic_sig[5000] = 32767;
-    mic_sig[5001] = -32767;
-    mic_sig[5002] = 32720;
-
-    SoftwareAecDiag diag;
-    diag.UpdateAfeState(true, true, "SR_LOW_COST(NLP_OFF)");
-
-    const size_t chunk = 240;  // 10 ms @ 24 kHz
-    std::vector<int16_t> afe_out(160);  // 10 ms @ 16 kHz, 12 dB (0.25x) residual echo
-    bool logged = false;
-    for (size_t pos = 0; pos + chunk <= ref_sig.size(); pos += chunk) {
-        for (size_t j = 0; j < afe_out.size(); ++j) {
-            afe_out[j] = static_cast<int16_t>(mic_sig[pos + (j * 3) / 2] / 4);
-        }
-        diag.ObserveAfeOutput(afe_out.data(), afe_out.size());
-        if (diag.ObserveMicAndRef(mic_sig.data() + pos, ref_sig.data() + pos, chunk, kSr)) {
-            logged = true;
-        }
-    }
-    assert(logged);
-    auto snap = diag.GetSnapshot();
-    assert(snap.active_windows == 1);
-    assert(snap.aec_enabled && snap.wakenet_enabled);
-    assert(std::string(snap.afe_mode) == "SR_LOW_COST(NLP_OFF)");
-    assert(snap.mic_peak >= 32767);
-    assert(snap.clip_samples >= 3);
-    assert(snap.ref_rms > 1000.0f);
-    assert(snap.mic_rms > 800.0f);
-    assert(snap.afe_out_rms > 100.0f);
-    // 1/4 amplitude => ~12.04 dB ERLE.
-    assert(snap.erle_db > 11.0f && snap.erle_db < 13.5f);
-    // Estimated causal lag must match +15 ms (+/- 1 ms) with strong correlation.
-    assert(snap.est_lag_ms >= kTrueLagMs - 1 && snap.est_lag_ms <= kTrueLagMs + 1);
-    assert(snap.corr_peak > 0.85f);
-
-    // Idle silence frames must flip active_playback=false WITHOUT wiping latched metrics!
-    std::vector<int16_t> zeros(chunk, 0);
-    for (int i = 0; i < 20; ++i) {
-        assert(!diag.ObserveMicAndRef(zeros.data(), zeros.data(), chunk, kSr));
-    }
-    auto snap_idle = diag.GetSnapshot();
-    assert(!snap_idle.active_playback);
-    assert(snap_idle.active_windows == 1);
-    assert(snap_idle.est_lag_ms == snap.est_lag_ms);
-    assert(std::fabs(snap_idle.erle_db - snap.erle_db) < 0.01f);
-}
-
-static void TestAntiCausalNegativeLagDetection() {
-    constexpr int kSr = 24000;
-    constexpr int kSpMs = kSr / 1000;
-    constexpr int kTotalMs = 1300;
-    constexpr int kAntiCausalLeadMs = 10;  // R lags M by 10 ms => est_lag_ms = -10 ms!
-
-    std::vector<int16_t> mic_sig;
-    GenerateModulatedSignal(mic_sig, kSr, kTotalMs);
-    std::vector<int16_t> ref_sig(mic_sig.size(), 0);
-    const size_t delay = static_cast<size_t>(kAntiCausalLeadMs * kSpMs);
-    for (size_t i = delay; i < mic_sig.size(); ++i) {
-        ref_sig[i] = mic_sig[i - delay];
-    }
-
-    SoftwareAecDiag diag;
-    const size_t chunk = 240;
-    for (size_t pos = 0; pos + chunk <= ref_sig.size(); pos += chunk) {
-        diag.ObserveMicAndRef(mic_sig.data() + pos, ref_sig.data() + pos, chunk, kSr);
-    }
-    auto snap = diag.GetSnapshot();
-    assert(snap.active_windows >= 1);
-    assert(snap.est_lag_ms >= -kAntiCausalLeadMs - 1 && snap.est_lag_ms <= -kAntiCausalLeadMs + 1);
-    assert(snap.corr_peak > 0.85f);
-}
-
-int main() {
-    TestCausalInvertedEchoAndErle();
-    TestAntiCausalNegativeLagDetection();
-    {
-        // Test compact header formatting (< 120 bytes) and 30s NVS persist throttle.
-        constexpr int kSr = 24000;
-        std::vector<int16_t> sig;
-        GenerateModulatedSignal(sig, kSr, 2600);
-        SoftwareAecDiag diag;
-        const size_t chunk = 240;
-        char hdr[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
-        // Before 1st window completes, no NVS persist.
-        assert(!diag.TakePendingNvsSummary(500, 60, 30, hdr, sizeof(hdr)));
-        for (size_t pos = 0; pos < 24000; pos += chunk) {
-            diag.ObserveMicAndRef(sig.data() + pos, sig.data() + pos, chunk, kSr);
-        }
-        // First active window completes -> persists immediately.
-        assert(diag.TakePendingNvsSummary(1000, 60, 30, hdr, sizeof(hdr)));
-        std::string s(hdr);
-        assert(s.size() > 20 && s.size() < 120);
-        assert(s.find("erle=") == 0);
-        assert(s.find(";lag=") != std::string::npos);
-        assert(s.find(";gain=30") != std::string::npos);
-        assert(s.find(";buf=60") != std::string::npos);
-        // Same window does not re-persist.
-        assert(!diag.TakePendingNvsSummary(40000, 60, 30, hdr, sizeof(hdr)));
-        // Second active window completes -> throttled until >= 30000 ms elapsed.
-        for (size_t pos = 24000; pos < 48000; pos += chunk) {
-            diag.ObserveMicAndRef(sig.data() + pos, sig.data() + pos, chunk, kSr);
-        }
-        assert(!diag.TakePendingNvsSummary(30999, 60, 30, hdr, sizeof(hdr)));
-        assert(diag.TakePendingNvsSummary(31000, 60, 30, hdr, sizeof(hdr)));
-    }
-    std::printf("SoftwareAecDiag host tests passed!\n");
-    return 0;
-}
-"""
-
-
-
 WAKE_THRESHOLD_POLICY_TEST_DRIVER = r"""
 #include <cassert>
 #include <cmath>
@@ -770,6 +611,18 @@ int main() {
     policy.SetUserOverride(0.0f);
     auto d10 = policy.Update(false, 2800);
     assert(d10.changed && d10.use_default);
+
+    // 9. Global override atomic storage & HasActiveReferenceSignal ("[M, R]" R channel check)
+    WakeThresholdPolicy::SetGlobalOverride(0.55f);
+    assert(std::fabs(WakeThresholdPolicy::GetGlobalOverride() - 0.55f) < 0.001f);
+    WakeThresholdPolicy::SetGlobalOverride(0.0f);
+    assert(WakeThresholdPolicy::GetGlobalOverride() == 0.0f);
+
+    const int16_t silent_ref[8] = {5000, 0, -4000, 50, 3000, -100, 2000, 128};
+    assert(!WakeThresholdPolicy::HasActiveReferenceSignal(silent_ref, 8, 2));
+    const int16_t active_ref[8] = {0, 0, 0, 0, 0, -250, 0, 0};
+    assert(WakeThresholdPolicy::HasActiveReferenceSignal(active_ref, 8, 2));
+    assert(!WakeThresholdPolicy::HasActiveReferenceSignal(active_ref, 8, 1));
 
     std::printf("WakeThresholdPolicy host tests passed!\n");
     return 0;
@@ -847,41 +700,6 @@ class CoreS3ChildListeningTests(unittest.TestCase):
                 f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
             )
             self.assertIn("SoftwareAecRef host tests passed!", run_res.stdout)
-
-    def test_software_aec_diag(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src = Path(tmpdir) / "test_software_aec_diag.cc"
-            exe = Path(tmpdir) / "test_software_aec_diag"
-            src.write_text(SOFTWARE_AEC_DIAG_TEST_DRIVER, encoding="utf-8")
-
-            compile_res = subprocess.run(
-                [
-                    "g++",
-                    "-std=c++23",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{CORES3_DIR}",
-                    str(src),
-                    "-o",
-                    str(exe),
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(
-                compile_res.returncode,
-                0,
-                f"g++ failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
-            )
-
-            run_res = subprocess.run([str(exe)], capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
-            )
-            self.assertIn("SoftwareAecDiag host tests passed!", run_res.stdout)
 
     def test_wake_threshold_policy(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1009,7 +827,6 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertIn("aec_ref_.Reset()", codec_cc)
         self.assertIn("kSoftwareAecBaseMaxBufferMs = 70", codec_cc)
         self.assertIn("AUDIO_CODEC_DMA_FRAME_NUM", codec_cc)
-        self.assertIn("aec_diag_.ObserveMicAndRef(", codec_cc)
         self.assertRegex(
             kconfig,
             r"config CORES3_SOFTWARE_AEC_REF_DELAY_MS[\s\S]*?default 0\b",
@@ -1023,11 +840,10 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertIn("AFE_TYPE_SR", afe_cc)
         self.assertIn("AEC_MODE_SR_LOW_COST", afe_cc)
         self.assertIn("SR_LOW_COST(NLP_OFF)", afe_cc)
-        self.assertIn("codec_->ObserveAfeOutput(", afe_cc)
-        self.assertIn("codec_->UpdateAfeDiagState(", afe_cc)
+        self.assertIn("WakeThresholdPolicy::HasActiveReferenceSignal(", afe_cc)
+        self.assertIn("WakeThresholdPolicy::GetGlobalOverride()", afe_cc)
 
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")
-        self.assertIn("self.audio_input.get_aec_diag", board_cc)
         self.assertIn("self.audio_input.set_aec_delay", board_cc)
         self.assertIn("self.audio_input.set_wake_threshold", board_cc)
         self.assertIn("config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT", kconfig)
@@ -1035,9 +851,6 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             kconfig,
             r"config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT[\s\S]*?default 52\b",
         )
-        ota_cc = (MAIN_DIR / "ota.cc").read_text(encoding="utf-8")
-        self.assertIn("X-Aec-Diag", ota_cc)
-        self.assertIn("last_aec_diag", ota_cc)
 
         afe_src = (MAIN_DIR / "audio" / "engines" / "afe_audio_engine.cc").read_text(
             encoding="utf-8"
@@ -1056,12 +869,6 @@ class CoreS3ChildListeningTests(unittest.TestCase):
 
         assets_src = (MAIN_DIR / "assets.cc").read_text(encoding="utf-8")
         self.assertIn("RedactUrlForLog", assets_src)
-
-        custom_ww = (MAIN_DIR / "audio" / "wake_words" / "custom_wake_word.cc").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("multinet_ == nullptr", custom_ww)
-        self.assertIn("multinet_model_data_ == nullptr", custom_ww)
 
         # Two-phase wireless assets OTA & corrupt-partition self-heal invariants:
         # UpgradeAssets must NEVER call assets.Download() after assets.Apply().

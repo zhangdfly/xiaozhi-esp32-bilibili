@@ -81,8 +81,8 @@ private:
     // uses it to reject a fetch result produced before a disable/re-enable cycle.
     std::atomic<uint32_t> control_generation_{0};
     WakeDetector wake_detector_ = WakeDetector::kNone;
-    const char* afe_aec_mode_name_ = "unknown";
     WakeThresholdPolicy wake_threshold_policy_;
+    std::atomic<int64_t> last_ref_active_ms_{-1};
 
     std::unique_ptr<CustomWakeWord> custom_wake_word_;
     std::vector<std::string> wake_words_;

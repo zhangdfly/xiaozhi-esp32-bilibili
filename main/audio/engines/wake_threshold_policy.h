@@ -2,7 +2,9 @@
 #define WAKE_THRESHOLD_POLICY_H_
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 // Dual-threshold WakeNet9 sensitivity controller with release hysteresis.
@@ -24,6 +26,7 @@ public:
     static constexpr float kMinThreshold = 0.40f;
     static constexpr float kMaxThreshold = 0.90f;
     static constexpr int64_t kPlaybackHoldMs = 500;
+    static constexpr int16_t kActiveRefSampleThreshold = 128;
 
     struct Decision {
         bool changed = false;
@@ -35,6 +38,35 @@ public:
     WakeThresholdPolicy(float config_idle_threshold, float config_playback_threshold)
         : config_idle_threshold_(SanitizeOptional(config_idle_threshold)),
           config_playback_threshold_(SanitizeOptional(config_playback_threshold)) {}
+
+    // Process-wide runtime override (0 = auto dual-threshold, 0.40..0.90 = override),
+    // avoiding changes to the shared upstream AudioCodec base class.
+    static void SetGlobalOverride(float threshold) {
+        GlobalOverrideStorage().store(SanitizeOptional(threshold), std::memory_order_relaxed);
+    }
+
+    static float GetGlobalOverride() {
+        return GlobalOverrideStorage().load(std::memory_order_relaxed);
+    }
+
+    // Checks whether the last channel (reference R in interleaved "[M..., R]")
+    // contains non-silent playback audio.
+    static bool HasActiveReferenceSignal(const int16_t* interleaved, size_t total_samples,
+                                         int total_channels) {
+        if (interleaved == nullptr || total_channels < 2) {
+            return false;
+        }
+        const size_t ch = static_cast<size_t>(total_channels);
+        const size_t ref_offset = ch - 1;
+        for (size_t i = ref_offset; i < total_samples; i += ch) {
+            const int32_t v = static_cast<int32_t>(interleaved[i]);
+            const int32_t mag = v < 0 ? -v : v;
+            if (mag > kActiveRefSampleThreshold) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     void SetUserOverride(float threshold) {
         const float sanitized = SanitizeOptional(threshold);
@@ -85,7 +117,6 @@ public:
             initialized_ = true;
             applied_use_default_ = target_use_default;
             applied_threshold_ = target;
-            // Only emit at startup if non-default or forced.
             d.changed = !target_use_default || force_emit_;
             force_emit_ = false;
             return d;
@@ -104,6 +135,11 @@ public:
     }
 
 private:
+    static std::atomic<float>& GlobalOverrideStorage() {
+        static std::atomic<float> value{0.0f};
+        return value;
+    }
+
     static float SanitizeOptional(float v) {
         if (v <= 0.0f) {
             return 0.0f;

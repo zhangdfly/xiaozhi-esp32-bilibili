@@ -3,10 +3,10 @@
 #include <driver/i2c_master.h>
 #include <driver/i2s_tdm.h>
 #include <esp_log.h>
-#include <esp_timer.h>
 
 #include <algorithm>
 
+#include "audio/engines/wake_threshold_policy.h"
 #include "settings.h"
 
 #define TAG "CoreS3AudioCodec"
@@ -215,20 +215,11 @@ void CoreS3AudioCodec::Start() {
     }
     int saved_thr_pct = settings.GetInt(kNvsWakeThresholdKey, 0);
     if (saved_thr_pct >= kWakeThresholdMinPct && saved_thr_pct <= kWakeThresholdMaxPct) {
-        SetWakeWordThresholdOverride(static_cast<float>(saved_thr_pct) / 100.0f);
+        WakeThresholdPolicy::SetGlobalOverride(static_cast<float>(saved_thr_pct) / 100.0f);
     }
     ESP_LOGI(TAG,
              "CoreS3AudioCodec configured mic gain: %.1f dB, sw_aec_delay: %d ms, wake_thr: %d%%",
              input_gain_, GetSoftwareAecDelayMs(), saved_thr_pct);
-}
-
-void CoreS3AudioCodec::ObserveAfeOutput(const int16_t* samples, size_t count) {
-    aec_diag_.ObserveAfeOutput(samples, count);
-}
-
-void CoreS3AudioCodec::UpdateAfeDiagState(bool aec_enabled, bool wakenet_enabled,
-                                          const char* afe_mode) {
-    aec_diag_.UpdateAfeState(aec_enabled, wakenet_enabled, afe_mode);
 }
 
 void CoreS3AudioCodec::SetSoftwareAecDelayMs(int delay_ms) {
@@ -246,45 +237,6 @@ int CoreS3AudioCodec::GetSoftwareAecDelayMs() const {
     }
     return static_cast<int>(aec_ref_.startup_delay_samples() * 1000 /
                             static_cast<size_t>(output_sample_rate_));
-}
-
-SoftwareAecRef::Stats CoreS3AudioCodec::GetAecRefStats() const { return aec_ref_.GetStats(); }
-
-SoftwareAecDiag::Snapshot CoreS3AudioCodec::GetAecDiagSnapshot() const {
-    return aec_diag_.GetSnapshot();
-}
-
-bool CoreS3AudioCodec::IsPlaybackReferenceActive() const {
-    return output_enabled_ && !aec_ref_.IsIdle();
-}
-
-float CoreS3AudioCodec::GetWakeWordThresholdOverride() const {
-    return wake_threshold_override_.load(std::memory_order_relaxed);
-}
-
-void CoreS3AudioCodec::SetWakeWordThresholdOverride(float threshold) {
-    float clamped = 0.0f;
-    if (threshold > 0.0f) {
-        clamped =
-            std::clamp(threshold, kWakeThresholdMinPct / 100.0f, kWakeThresholdMaxPct / 100.0f);
-    }
-    wake_threshold_override_.store(clamped, std::memory_order_relaxed);
-}
-
-void CoreS3AudioCodec::OnPeriodicTick() {
-    char summary[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
-    {
-        std::lock_guard<std::mutex> lock(diag_persist_mutex_);
-        if (!diag_nvs_dirty_) {
-            return;
-        }
-        std::memcpy(summary, diag_nvs_buf_, sizeof(summary));
-        diag_nvs_dirty_ = false;
-    }
-    if (summary[0] != '\0') {
-        Settings settings("audio", true);
-        settings.SetString(SoftwareAecDiag::kNvsLastDiagKey, summary);
-    }
 }
 
 void CoreS3AudioCodec::SetOutputVolume(int volume) {
@@ -376,33 +328,6 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(
             esp_codec_dev_read(input_dev_, mic_read_buf_.data(), frames * sizeof(int16_t)));
         aec_ref_.PopReference(ref_read_buf_.data(), frames);
-        const bool should_log = aec_diag_.ObserveMicAndRef(
-            mic_read_buf_.data(), ref_read_buf_.data(), frames, input_sample_rate_);
-        const auto r = aec_ref_.GetStats();
-        const int buf_ms = input_sample_rate_ > 0
-                               ? static_cast<int>(r.buffered_samples * 1000 /
-                                                  static_cast<size_t>(input_sample_rate_))
-                               : 0;
-        if (should_log) {
-            const auto d = aec_diag_.GetSnapshot();
-            ESP_LOGI(TAG,
-                     "AEC diag: mic=%.0f peak=%u clip=%lu ref=%.0f out=%.0f erle=%.1fdB "
-                     "lag=%dms(r=%.2f) buf=%dms ovf=%lu und=%lu delay=%dms aec=%d wn=%d mode=%s",
-                     d.mic_rms, static_cast<unsigned>(d.mic_peak),
-                     static_cast<unsigned long>(d.clip_samples), d.ref_rms, d.afe_out_rms,
-                     d.erle_db, d.est_lag_ms, d.corr_peak, buf_ms,
-                     static_cast<unsigned long>(r.overflow_count),
-                     static_cast<unsigned long>(r.underrun_count), GetSoftwareAecDelayMs(),
-                     d.aec_enabled ? 1 : 0, d.wakenet_enabled ? 1 : 0, d.afe_mode);
-        }
-        char summary[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
-        if (aec_diag_.TakePendingNvsSummary(esp_timer_get_time() / 1000, buf_ms,
-                                            static_cast<int>(input_gain_ + 0.5f), summary,
-                                            sizeof(summary))) {
-            std::lock_guard<std::mutex> lock(diag_persist_mutex_);
-            std::memcpy(diag_nvs_buf_, summary, sizeof(diag_nvs_buf_));
-            diag_nvs_dirty_ = true;
-        }
         SoftwareAecRef::InterleaveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), dest,
                                             frames);
         return static_cast<int>(frames * 2);

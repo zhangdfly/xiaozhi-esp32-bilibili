@@ -5,12 +5,10 @@
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
 
-#include <atomic>
 #include <mutex>
 #include <vector>
 
 #include "audio_codec.h"
-#include "software_aec_diag.h"
 #include "software_aec_ref.h"
 
 class CoreS3AudioCodec : public AudioCodec {
@@ -26,13 +24,8 @@ private:
     esp_codec_dev_handle_t input_dev_ = nullptr;
     std::mutex input_mutex_;
     SoftwareAecRef aec_ref_;
-    SoftwareAecDiag aec_diag_;
     std::vector<int16_t> mic_read_buf_;
     std::vector<int16_t> ref_read_buf_;
-    std::atomic<float> wake_threshold_override_{0.0f};
-    std::mutex diag_persist_mutex_;
-    bool diag_nvs_dirty_ = false;
-    char diag_nvs_buf_[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
 
     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
                               gpio_num_t din);
@@ -52,18 +45,9 @@ public:
     virtual void SetInputGain(float gain) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
-    virtual void ObserveAfeOutput(const int16_t* samples, size_t count) override;
-    virtual void UpdateAfeDiagState(bool aec_enabled, bool wakenet_enabled,
-                                    const char* afe_mode) override;
-    virtual bool IsPlaybackReferenceActive() const override;
-    virtual float GetWakeWordThresholdOverride() const override;
-    virtual void OnPeriodicTick() override;
 
     void SetSoftwareAecDelayMs(int delay_ms);
     int GetSoftwareAecDelayMs() const;
-    void SetWakeWordThresholdOverride(float threshold);
-    SoftwareAecRef::Stats GetAecRefStats() const;
-    SoftwareAecDiag::Snapshot GetAecDiagSnapshot() const;
 };
 
 #endif  // _CORES3_AUDIO_CODEC_H

@@ -108,11 +108,10 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
             }
         });
         if (!custom_wake_word_->Initialize(codec_, models_)) {
-            ESP_LOGW(TAG,
-                     "MultiNet wake-word detector failed to initialize; continuing without wake "
-                     "word so OTA/assets sync and manual chat remain available");
+            ESP_LOGE(TAG, "Failed to initialize MultiNet wake-word detector");
             custom_wake_word_.reset();
             wake_detector_ = WakeDetector::kNone;
+            return false;
         }
     } else if (wakenet_model_name != nullptr) {
         wake_detector_ = WakeDetector::kWakeNet;
@@ -176,8 +175,6 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     constexpr aec_nlp_level_t kAecNlpLevel = AEC_NLP_LEVEL_NORMAL;
     constexpr const char* kAfeAecModeName = "SR_LOW_COST(NLP_OFF)";
 #endif
-    afe_aec_mode_name_ = kAfeAecModeName;
-
     afe_config_t* afe_config =
         afe_config_init(input_format.c_str(), models_, kAfeType, AFE_MODE_LOW_COST);
     if (afe_config == nullptr) {
@@ -308,7 +305,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     ESP_LOGI(TAG,
              "Initialized AFE (%s), detector: %s, AEC: %s (len=%d), NS: %s, AGC: %s, feed: %d, "
              "fetch: %d",
-             afe_aec_mode_name_, detector, codec_->input_reference() ? "on" : "off",
+             kAfeAecModeName, detector, codec_->input_reference() ? "on" : "off",
 #ifdef CONFIG_AFE_AEC_FILTER_LENGTH
              CONFIG_AFE_AEC_FILTER_LENGTH,
 #else
@@ -316,7 +313,6 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 #endif
              ns_str, agc_str, afe_iface_->get_feed_chunksize(afe_data_),
              afe_iface_->get_fetch_chunksize(afe_data_));
-    codec_->UpdateAfeDiagState(false, false, afe_aec_mode_name_);
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -331,6 +327,12 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     }
     if (afe_data_ == nullptr || (bits & kAfeActive) == 0) {
         return;
+    }
+
+    if (codec_->input_reference() && codec_->output_enabled() &&
+        WakeThresholdPolicy::HasActiveReferenceSignal(data.data(), data.size(),
+                                                      codec_->input_channels())) {
+        last_ref_active_ms_.store(esp_timer_get_time() / 1000, std::memory_order_relaxed);
     }
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
@@ -456,17 +458,15 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->disable_wakenet(afe_data_);
         }
     }
-    bool aec_active = false;
     if (codec_->input_reference()) {
-        aec_active = (bits & kWakeWordEnabled) ||
-                     (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (aec_active) {
+        const bool enable_aec = (bits & kWakeWordEnabled) ||
+                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+        if (enable_aec) {
             afe_iface_->enable_aec(afe_data_);
         } else {
             afe_iface_->disable_aec(afe_data_);
         }
     }
-    codec_->UpdateAfeDiagState(aec_active, (bits & kWakeWordEnabled) != 0, afe_aec_mode_name_);
 }
 
 void AfeAudioEngine::UpdateWakeNetThreshold() {
@@ -474,10 +474,16 @@ void AfeAudioEngine::UpdateWakeNetThreshold() {
         wake_detector_ != WakeDetector::kWakeNet) {
         return;
     }
-    wake_threshold_policy_.SetUserOverride(codec_->GetWakeWordThresholdOverride());
+    wake_threshold_policy_.SetUserOverride(WakeThresholdPolicy::GetGlobalOverride());
     const int64_t now_ms = esp_timer_get_time() / 1000;
-    const auto decision =
-        wake_threshold_policy_.Update(codec_->IsPlaybackReferenceActive(), now_ms);
+    const int64_t last_ref_ms = last_ref_active_ms_.load(std::memory_order_relaxed);
+    constexpr int64_t kRefActiveWindowMs = 150;
+    const bool playback_active =
+        codec_->output_enabled() &&
+        (codec_->input_reference()
+             ? (last_ref_ms >= 0 && (now_ms - last_ref_ms) < kRefActiveWindowMs)
+             : true);
+    const auto decision = wake_threshold_policy_.Update(playback_active, now_ms);
     if (!decision.changed) {
         return;
     }
@@ -535,10 +541,6 @@ void AfeAudioEngine::ProcessingTask() {
                 ESP_LOGW(TAG, "AFE fetch failed: %d", result->ret_value);
             }
             continue;
-        }
-
-        if (result->data != nullptr && result->data_size > 0) {
-            codec_->ObserveAfeOutput(result->data, result->data_size / sizeof(int16_t));
         }
 
         EventBits_t bits = xEventGroupGetBits(event_group_);
