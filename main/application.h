@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "ambient_listen_policy.h"
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
@@ -40,6 +41,7 @@
 #define MAIN_EVENT_STOP_LISTENING (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED (1 << 13)
+#define MAIN_EVENT_AMBIENT_TICK (1 << 14)
 
 enum AecMode {
     kAecOff,
@@ -123,6 +125,8 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    AmbientStatus GetAmbientStatus();
+    AmbientStatus SetAmbientMode(AmbientMode mode, int duration_minutes);
 
     /**
      * Reset protocol resources (thread-safe)
@@ -140,11 +144,18 @@ private:
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
+    esp_timer_handle_t ambient_timer_handle_ = nullptr;
+    bool ambient_timer_running_ = false;
     DeviceStateMachine state_machine_;
-    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    std::atomic<ListeningMode> listening_mode_{kListeningModeAutoStop};
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
     AudioService audio_service_;
+    mutable std::mutex ambient_mutex_;
+    AmbientListenPolicy ambient_policy_;
+    std::atomic<bool> ambient_silent_opening_{false};
+    std::atomic<bool> ambient_wake_awaiting_tts_{false};
+    std::atomic<int64_t> ambient_wake_started_ms_{0};
     NotifyPlayer notify_player_;
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     BilibiliPlaybackController bilibili_playback_;
@@ -197,6 +208,21 @@ private:
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
     ListeningMode GetDefaultListeningMode() const;
+
+    static int64_t NowMs();
+    bool IsBilibiliActive() const;
+    bool IsAmbientSessionActive() const;
+    AmbientContext BuildAmbientContext() const;
+    const char* GetIdleStatusText() const;
+    void RefreshIdleStatusBar();
+    void UpdateAmbientTimer();
+    void ApplyAmbientActions(const AmbientActions& actions);
+    void SyncAmbientEnvironment();
+    void AbortAmbientForPreemption();
+    void HandleAmbientVadChange(bool speaking);
+    void HandleAmbientTickEvent();
+    void ContinueAmbientOpenAudioChannel();
+    void HandleAmbientServerMessage(const std::string& action, const std::string& reason);
 
     // State change handler called by state machine
     void OnStateChanged(DeviceState old_state, DeviceState new_state);

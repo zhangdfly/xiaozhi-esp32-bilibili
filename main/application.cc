@@ -53,6 +53,18 @@ Application::Application()
                                                 .name = "clock_timer",
                                                 .skip_unhandled_events = true};
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    esp_timer_create_args_t ambient_timer_args = {
+        .callback =
+            [](void* arg) {
+                Application* app = (Application*)arg;
+                xEventGroupSetBits(app->event_group_, MAIN_EVENT_AMBIENT_TICK);
+            },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "ambient_timer",
+        .skip_unhandled_events = true};
+    esp_timer_create(&ambient_timer_args, &ambient_timer_handle_);
 }
 
 Application::~Application() {
@@ -60,6 +72,10 @@ Application::~Application() {
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     bilibili_playback_.Stop();
 #endif
+    if (ambient_timer_handle_ != nullptr) {
+        esp_timer_stop(ambient_timer_handle_);
+        esp_timer_delete(ambient_timer_handle_);
+    }
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
@@ -115,6 +131,7 @@ void Application::Initialize() {
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             board.GetDisplay()->SetChatMessage("assistant", ready.title.c_str());
             board.GetDisplay()->SetEmotion("music");
+            SyncAmbientEnvironment();
             if (GetDeviceState() == kDeviceStateListening) {
                 SetDeviceState(kDeviceStateIdle);
             } else if (GetDeviceState() == kDeviceStateIdle &&
@@ -141,6 +158,7 @@ void Application::Initialize() {
                     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 }
             }
+            SyncAmbientEnvironment();
         });
     });
     if (!bilibili_playback_.Start()) {
@@ -240,12 +258,13 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_AMBIENT_TICK;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            AbortAmbientForPreemption();
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -302,15 +321,44 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    // Drop the remaining packets. Leaving them in the queue would
-                    // stall the Opus codec task (it waits for queue space), which in
-                    // turn deadlocks the whole audio input pipeline, as no new
-                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
-                    while (audio_service_.PopPacketFromSendQueue())
-                        ;
-                    break;
+            if (GetDeviceState() == kDeviceStateIdle) {
+                bool should_buffer = false;
+                bool should_send = false;
+                {
+                    std::lock_guard<std::mutex> lock(ambient_mutex_);
+                    should_buffer = ambient_policy_.ShouldBufferSendAudio();
+                    should_send = ambient_policy_.ShouldSendAudio();
+                }
+                if (should_buffer) {
+                    // Preserve pre-roll and handshake-window Opus frames until WSS opens.
+                } else if (should_send) {
+                    while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                        if (!protocol_ || !protocol_->SendAudio(std::move(packet))) {
+                            audio_service_.ClearSendQueue();
+                            const auto ctx = BuildAmbientContext();
+                            AmbientActions actions;
+                            {
+                                std::lock_guard<std::mutex> lock(ambient_mutex_);
+                                actions = ambient_policy_.OnChannelClosed(NowMs(), ctx);
+                            }
+                            ApplyAmbientActions(actions);
+                            break;
+                        }
+                    }
+                } else {
+                    audio_service_.ClearSendQueue();
+                }
+            } else {
+                while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                    if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                        // Drop the remaining packets. Leaving them in the queue would
+                        // stall the Opus codec task (it waits for queue space), which in
+                        // turn deadlocks the whole audio input pipeline, as no new
+                        // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
+                        while (audio_service_.PopPacketFromSendQueue())
+                            ;
+                        break;
+                    }
                 }
             }
         }
@@ -320,10 +368,17 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
-            if (GetDeviceState() == kDeviceStateListening) {
+            const auto state = GetDeviceState();
+            if (state == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
+            } else if (state == kDeviceStateIdle) {
+                HandleAmbientVadChange(audio_service_.IsVoiceDetected());
             }
+        }
+
+        if (bits & MAIN_EVENT_AMBIENT_TICK) {
+            HandleAmbientTickEvent();
         }
 
         if (bits & MAIN_EVENT_SCHEDULE) {
@@ -339,6 +394,16 @@ void Application::Run() {
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+            HandleAmbientTickEvent();
+
+            // Safety recovery if server sent ambient:wake but never followed up with tts:start.
+            if (ambient_wake_awaiting_tts_.load(std::memory_order_acquire) &&
+                GetDeviceState() == kDeviceStateSpeaking &&
+                (NowMs() - ambient_wake_started_ms_.load(std::memory_order_acquire)) >= 15000) {
+                ESP_LOGW(TAG, "Ambient wake timed out waiting for tts:start; returning to idle");
+                ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
+                SetDeviceState(kDeviceStateIdle);
+            }
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -383,6 +448,7 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
+    AbortAmbientForPreemption();
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
@@ -659,8 +725,18 @@ void Application::InitializeProtocol() {
     protocol_->OnConnected([this]() { DismissAlert(); });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        if (ambient_silent_opening_.load(std::memory_order_acquire) ||
+            (GetDeviceState() == kDeviceStateIdle && IsAmbientSessionActive())) {
+            ESP_LOGW(TAG, "Suppressing network alert during silent ambient turn: %s",
+                     message.c_str());
+            return;
+        }
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
+    });
+
+    protocol_->OnAmbientMessage([this](const std::string& action, const std::string& reason) {
+        HandleAmbientServerMessage(action, reason);
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
@@ -670,7 +746,9 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (!ambient_silent_opening_.load(std::memory_order_acquire)) {
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        }
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
                      "Server sample rate %d does not match device output sample rate %d, "
@@ -688,6 +766,17 @@ void Application::InitializeProtocol() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 #endif
         Schedule([this]() {
+            const bool was_idle = (GetDeviceState() == kDeviceStateIdle);
+            const auto ctx = BuildAmbientContext();
+            AmbientActions ambient_actions;
+            {
+                std::lock_guard<std::mutex> lock(ambient_mutex_);
+                ambient_actions = ambient_policy_.OnChannelClosed(NowMs(), ctx);
+            }
+            if (was_idle) {
+                ApplyAmbientActions(ambient_actions);
+                return;
+            }
 #if CONFIG_BILIBILI_AUDIO_ENABLED
             if (!bilibili_playback_.IsActive()) {
                 auto display = Board::GetInstance().GetDisplay();
@@ -750,6 +839,7 @@ void Application::InitializeProtocol() {
                 // Transition synchronously on the receive task so immediate WSS
                 // binary pre-buffer frames following tts:start in the same TCP
                 // read buffer are never dropped or wiped by a deferred reset.
+                ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
                 aborted_.store(false);
                 const bool entering_speaking = GetDeviceState() != kDeviceStateSpeaking &&
                                                state_machine_.CanTransitionTo(kDeviceStateSpeaking);
@@ -777,7 +867,7 @@ void Application::InitializeProtocol() {
                             return;
                         }
 #endif
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (listening_mode_.load() == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);
@@ -912,7 +1002,7 @@ void Application::DismissAlert() {
     last_error_message_.clear();
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
-        display->SetStatus(Lang::Strings::STANDBY);
+        display->SetStatus(GetIdleStatusText());
 #if CONFIG_BILIBILI_AUDIO_ENABLED
         display->SetEmotion(bilibili_playback_.IsActive() ? "music" : "standby");
 #else
@@ -962,6 +1052,7 @@ void Application::HandleToggleChatEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        AbortAmbientForPreemption();
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -1029,6 +1120,7 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        AbortAmbientForPreemption();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
@@ -1083,6 +1175,7 @@ void Application::HandleWakeWordDetectedEvent() {
 #endif
 
     if (state == kDeviceStateIdle) {
+        AbortAmbientForPreemption();
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
         StopNotification();
@@ -1181,6 +1274,9 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    if (new_state != kDeviceStateSpeaking) {
+        ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1190,11 +1286,14 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(true);
+            SyncAmbientEnvironment();
             // Keep a just-raised network error visible. SetDeviceState(idle)
             // queues STATE_CHANGED after Alert(), and the idle handler would
             // otherwise wipe the status, emotion, and chat message.
             if (last_error_message_.empty()) {
-                display->SetStatus(Lang::Strings::STANDBY);
+                display->SetStatus(GetIdleStatusText());
 #if CONFIG_BILIBILI_AUDIO_ENABLED
                 if (bilibili_playback_.IsActive()) {
                     display->SetEmotion("music");
@@ -1209,15 +1308,15 @@ void Application::HandleStateChangedEvent() {
                     "standby");  // Then set emotion (wechat mode checks child count)
 #endif
             }
-            audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(true);
             break;
         case kDeviceStateConnecting:
+            SyncAmbientEnvironment();
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("thinking");
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
+            SyncAmbientEnvironment();
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("listening");
 
@@ -1227,7 +1326,8 @@ void Application::HandleStateChangedEvent() {
                 // voice processing. This prevents audio truncation when STOP arrives
                 // late due to network jitter. Instead of blocking the main loop here,
                 // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
-                if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
+                if (listening_mode_.load() == kListeningModeAutoStop &&
+                    !audio_service_.IsPlaybackIdle()) {
                     pending_listening_start_ = true;
                 } else {
                     StartListeningAudio();
@@ -1237,24 +1337,28 @@ void Application::HandleStateChangedEvent() {
             }
             break;
         case kDeviceStateSpeaking:
+            SyncAmbientEnvironment();
             display->SetStatus(Lang::Strings::SPEAKING);
 
-            if (listening_mode_ != kListeningModeRealtime) {
+            if (listening_mode_.load() != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
             break;
         case kDeviceStateNotifying:
+            SyncAmbientEnvironment();
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             break;
         case kDeviceStateWifiConfiguring:
+            SyncAmbientEnvironment();
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(false);
             break;
         default:
+            SyncAmbientEnvironment();
             // Do nothing
             break;
     }
@@ -1268,7 +1372,7 @@ void Application::StartListeningAudio() {
     }
 
     // Send the start listening command
-    protocol_->SendStartListening(listening_mode_);
+    protocol_->SendStartListening(listening_mode_.load());
     audio_service_.EnableVoiceProcessing(true);
 
     ConfigureWakeWordForListening();
@@ -1344,6 +1448,7 @@ void Application::RegisterBilibiliTools() {
                 return;
             }
             Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            SyncAmbientEnvironment();
         });
 
     mcp_server.AddTool("self.bilibili.stop", "Stop the current Bilibili audio playback.",
@@ -1371,12 +1476,14 @@ bool Application::StopBilibiliPlayback() {
         if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         }
+        SyncAmbientEnvironment();
     }
     return had_active_playback;
 }
 #endif
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+    AbortAmbientForPreemption();
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     if (bilibili_playback_.IsActive()) {
         StopBilibiliPlayback();
@@ -1464,7 +1571,7 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
-    listening_mode_ = mode;
+    listening_mode_.store(mode);
     SetDeviceState(kDeviceStateListening);
 }
 
@@ -1474,6 +1581,7 @@ ListeningMode Application::GetDefaultListeningMode() const {
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
+    AbortAmbientForPreemption();
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
@@ -1501,6 +1609,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
     }
+    AbortAmbientForPreemption();
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     StopBilibiliPlayback();
 #endif
@@ -1595,6 +1704,7 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         // callbacks), so schedule the invocation instead of running it here
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateIdle) {
+                AbortAmbientForPreemption();
 #if CONFIG_BILIBILI_AUDIO_ENABLED
                 StopBilibiliPlayback();
 #endif
@@ -1637,6 +1747,10 @@ bool Application::CanEnterSleepMode() {
         return false;
     }
 #endif
+
+    if (IsAmbientSessionActive()) {
+        return false;
+    }
 
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         return false;
@@ -1697,6 +1811,7 @@ void Application::PlaySound(const std::string_view& sound) { audio_service_.Play
 
 void Application::ResetProtocol() {
     Schedule([this]() {
+        AbortAmbientForPreemption();
         if (GetDeviceState() == kDeviceStateNotifying) {
             StopNotification();
         }
@@ -1710,4 +1825,248 @@ void Application::ResetProtocol() {
         // Reset protocol
         protocol_.reset();
     });
+}
+
+int64_t Application::NowMs() { return esp_timer_get_time() / 1000; }
+
+bool Application::IsBilibiliActive() const {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    return bilibili_playback_.IsActive();
+#else
+    return false;
+#endif
+}
+
+bool Application::IsAmbientSessionActive() const {
+    std::lock_guard<std::mutex> lock(ambient_mutex_);
+    return ambient_policy_.IsSessionActive();
+}
+
+AmbientContext Application::BuildAmbientContext() const {
+    AmbientContext ctx;
+    ctx.is_idle = (GetDeviceState() == kDeviceStateIdle);
+    ctx.bilibili_active = IsBilibiliActive();
+    ctx.supports_ambient_protocol = protocol_ && protocol_->SupportsAmbientListen();
+    ctx.channel_opened = protocol_ && protocol_->IsAudioChannelOpened();
+    ctx.playback_idle = const_cast<AudioService&>(audio_service_).IsPlaybackIdle();
+    ctx.voice_detected = audio_service_.IsVoiceDetected();
+    return ctx;
+}
+
+const char* Application::GetIdleStatusText() const {
+    std::lock_guard<std::mutex> lock(ambient_mutex_);
+    if (ambient_policy_.ShouldShowCapturingStatus()) {
+        return Lang::Strings::AMBIENT_CAPTURING;
+    }
+    return Lang::Strings::STANDBY;
+}
+
+void Application::RefreshIdleStatusBar() {
+    if (GetDeviceState() == kDeviceStateIdle && last_error_message_.empty()) {
+        auto* display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->SetStatus(GetIdleStatusText());
+        }
+    }
+}
+
+void Application::UpdateAmbientTimer() {
+    if (ambient_timer_handle_ == nullptr) {
+        return;
+    }
+    bool need_fast_timer = false;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        need_fast_timer = ambient_policy_.ShouldRunFastTimer();
+    }
+    if (need_fast_timer && !ambient_timer_running_) {
+        esp_timer_start_periodic(ambient_timer_handle_, 100000);  // 100 ms
+        ambient_timer_running_ = true;
+    } else if (!need_fast_timer && ambient_timer_running_) {
+        esp_timer_stop(ambient_timer_handle_);
+        ambient_timer_running_ = false;
+    }
+}
+
+AmbientStatus Application::GetAmbientStatus() {
+    HandleAmbientTickEvent();
+    std::lock_guard<std::mutex> lock(ambient_mutex_);
+    return ambient_policy_.GetStatus(NowMs());
+}
+
+AmbientStatus Application::SetAmbientMode(AmbientMode mode, int duration_minutes) {
+    const int64_t now_ms = NowMs();
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    AmbientStatus status;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.SetMode(mode, duration_minutes, now_ms, ctx);
+        status = ambient_policy_.GetStatus(now_ms);
+    }
+    ESP_LOGI(TAG, "Ambient mode set: mode=%s duration_min=%d active=%d monitoring=%d remaining=%d",
+             AmbientModeToString(status.mode), duration_minutes, status.active ? 1 : 0,
+             status.monitoring_now ? 1 : 0, status.remaining_minutes);
+    ApplyAmbientActions(actions);
+    return status;
+}
+
+void Application::ApplyAmbientActions(const AmbientActions& actions) {
+    if (actions.mode_expired) {
+        ESP_LOGI(TAG, "Ambient listening timer expired; auto-reverted to off");
+    }
+
+    if (actions.start_audio_capture) {
+        audio_service_.SetAmbientStreaming(true);
+    }
+
+    if (actions.stop_audio_capture) {
+        if (actions.send_stop_listening && !actions.discard_send_queue && protocol_ &&
+            protocol_->IsAudioChannelOpened()) {
+            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (!protocol_->SendAudio(std::move(packet))) {
+                    audio_service_.ClearSendQueue();
+                    break;
+                }
+            }
+        }
+        audio_service_.SetAmbientStreaming(false, actions.discard_send_queue);
+    } else if (actions.discard_send_queue) {
+        audio_service_.ClearSendQueue();
+    }
+
+    if (actions.send_start_ambient && protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->SendStartListening(kListeningModeAmbient);
+        xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+    }
+
+    if (actions.send_stop_listening && protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->SendStopListening();
+    }
+
+    if (actions.open_channel) {
+        Schedule([this]() { ContinueAmbientOpenAudioChannel(); });
+    }
+
+    if (actions.close_channel && protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+
+    if (actions.update_monitoring) {
+        bool want_monitoring = false;
+        {
+            std::lock_guard<std::mutex> lock(ambient_mutex_);
+            want_monitoring = ambient_policy_.IsMonitoringDesired();
+        }
+        audio_service_.EnableAmbientMonitoring(want_monitoring);
+    }
+
+    UpdateAmbientTimer();
+
+    if (actions.refresh_status_bar) {
+        RefreshIdleStatusBar();
+    }
+}
+
+void Application::SyncAmbientEnvironment() {
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnEnvironmentChanged(NowMs(), ctx);
+    }
+    ApplyAmbientActions(actions);
+}
+
+void Application::AbortAmbientForPreemption() {
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnPreempted(NowMs(), ctx);
+    }
+    ApplyAmbientActions(actions);
+}
+
+void Application::HandleAmbientVadChange(bool speaking) {
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnVadChange(speaking, NowMs(), ctx);
+    }
+    ApplyAmbientActions(actions);
+}
+
+void Application::HandleAmbientTickEvent() {
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnTick(NowMs(), ctx);
+    }
+    ApplyAmbientActions(actions);
+}
+
+void Application::ContinueAmbientOpenAudioChannel() {
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        if (ambient_policy_.GetPhase() != AmbientPhase::kOpeningChannel) {
+            return;
+        }
+    }
+
+    bool opened = false;
+    if (protocol_ && GetDeviceState() == kDeviceStateIdle && !IsBilibiliActive()) {
+        if (protocol_->IsAudioChannelOpened()) {
+            opened = true;
+        } else {
+            ambient_silent_opening_.store(true, std::memory_order_release);
+            opened = protocol_->OpenAudioChannel();
+            ambient_silent_opening_.store(false, std::memory_order_release);
+        }
+    }
+
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnChannelOpenResult(opened, NowMs(), ctx);
+    }
+    ApplyAmbientActions(actions);
+}
+
+void Application::HandleAmbientServerMessage(const std::string& action, const std::string& reason) {
+    ESP_LOGI(TAG, "Ambient server response: action=%s reason=%s", action.c_str(), reason.c_str());
+    const auto ctx = BuildAmbientContext();
+    AmbientActions actions;
+    {
+        std::lock_guard<std::mutex> lock(ambient_mutex_);
+        actions = ambient_policy_.OnServerAmbientResponse(action, reason, NowMs(), ctx);
+    }
+
+    if (actions.wake_device) {
+        // Transition synchronously on the receive thread (matching tts:start) so
+        // immediate stt + tts:start + TTS binary pre-buffer frames are never dropped
+        // and the empty cat-bed standby.gif exits immediately without repetition.
+        audio_service_.SetAmbientStreaming(false, true);
+        audio_service_.EnableAmbientMonitoring(false);
+        aborted_.store(false);
+        listening_mode_.store(GetDefaultListeningMode());
+        ambient_wake_awaiting_tts_.store(true, std::memory_order_release);
+        ambient_wake_started_ms_.store(NowMs(), std::memory_order_release);
+        audio_service_.ResetDecoder();
+        SetDeviceState(kDeviceStateSpeaking);
+        Schedule([this]() {
+            UpdateAmbientTimer();
+            auto& board = Board::GetInstance();
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            if (GetDeviceState() == kDeviceStateSpeaking) {
+                board.GetDisplay()->SetEmotion("happy");
+            }
+        });
+        return;
+    }
+
+    Schedule([this, actions]() { ApplyAmbientActions(actions); });
 }
