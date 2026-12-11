@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -32,6 +33,10 @@ public:
     static constexpr size_t kMinFilledBins = kCorrWindowMs + kMaxLagMs + (-kMinLagMs);
     static constexpr size_t kReportWindowMs = 1000;
     static constexpr uint32_t kLogEveryWindows = 3;
+    static constexpr int64_t kNvsPersistIntervalMs = 30000;
+    static constexpr size_t kMaxCompactHeaderBytes = 120;
+    static constexpr char kNvsLastDiagKey[] = "last_aec_diag";
+    static_assert(sizeof(kNvsLastDiagKey) - 1 <= 15, "NVS key must be <= 15 chars");
 
     struct Snapshot {
         float mic_rms = 0.0f;
@@ -60,6 +65,8 @@ public:
         bin_ref_abs_sum_ = 0;
         bin_sample_count_ = 0;
         snapshot_ = Snapshot{};
+        last_persisted_window_ = 0;
+        last_persist_ms_ = -1;
         afe_out_sq_sum_.store(0, std::memory_order_relaxed);
         afe_out_samples_.store(0, std::memory_order_relaxed);
     }
@@ -204,6 +211,44 @@ public:
         return snapshot_;
     }
 
+    // Pure numeric summary (< 120 B, zero audio/text/PII/secrets) suitable for
+    // NVS caching (audio/last_aec_diag) and the X-Aec-Diag OTA check header.
+    static size_t FormatCompactHeader(const Snapshot& d, int buf_ms, int gain_db, char* out,
+                                      size_t out_size) {
+        if (out == nullptr || out_size == 0) {
+            return 0;
+        }
+        int n = std::snprintf(
+            out, out_size, "erle=%.1f;lag=%d;corr=%.2f;mic=%.0f;peak=%u;clip=%lu;buf=%d;gain=%d",
+            d.erle_db, d.est_lag_ms, d.corr_peak, d.mic_rms, static_cast<unsigned>(d.mic_peak),
+            static_cast<unsigned long>(d.clip_samples), buf_ms, gain_db);
+        if (n <= 0) {
+            out[0] = '\0';
+            return 0;
+        }
+        return std::min(static_cast<size_t>(n), out_size - 1);
+    }
+
+    // Throttled check (at most once per 30 s, only when a new active playback
+    // window has completed) returning a formatted header ready for NVS storage.
+    bool TakePendingNvsSummary(int64_t now_ms, int buf_ms, int gain_db, char* out,
+                               size_t out_size) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (snapshot_.active_windows == 0 || snapshot_.active_windows == last_persisted_window_) {
+            return false;
+        }
+        if (last_persist_ms_ >= 0 && (now_ms - last_persist_ms_) < kNvsPersistIntervalMs) {
+            return false;
+        }
+        const size_t len = FormatCompactHeader(snapshot_, buf_ms, gain_db, out, out_size);
+        if (len == 0) {
+            return false;
+        }
+        last_persisted_window_ = snapshot_.active_windows;
+        last_persist_ms_ = now_ms;
+        return true;
+    }
+
 private:
     void ResetAccumulatorsLocked() {
         window_mic_sq_ = 0;
@@ -288,6 +333,8 @@ private:
 
     std::atomic<uint64_t> afe_out_sq_sum_{0};
     std::atomic<uint32_t> afe_out_samples_{0};
+    uint32_t last_persisted_window_ = 0;
+    int64_t last_persist_ms_ = -1;
     Snapshot snapshot_{};
 };
 

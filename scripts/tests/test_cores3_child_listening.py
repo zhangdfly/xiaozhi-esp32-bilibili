@@ -507,6 +507,47 @@ int main() {
     TestOverflowDropsOldestAndResetClears();
     TestInterleaveMicAndRef();
     TestZeroStartupDelayCausalAndBurstStats();
+    {
+        // 24 kHz: 70 ms high-water (1680 samples), 0 ms delay, 100 ms rearm, 160 ms backing (3840).
+        SoftwareAecRef paced(1680, 0, 2400, 3840);
+        assert(paced.capacity() == 1680);
+        assert(paced.backing_capacity() == 3840);
+        std::vector<int16_t> chunk(240);
+        // Fill 60 ms initial TX DMA (6 x 10 ms)
+        for (int f = 0; f < 6; ++f) {
+            std::fill(chunk.begin(), chunk.end(), static_cast<int16_t>(f + 1));
+            paced.PushPlayback(chunk.data(), chunk.size());
+        }
+        assert(paced.BufferedSamples() == 1440);
+        assert(paced.GetStats().overflow_count == 0);
+        // Steady-state 10 ms push/pop loop (50 frames = 500 ms): ZERO overflows, ZERO underruns!
+        std::vector<int16_t> out(240, 0);
+        for (int f = 6; f < 56; ++f) {
+            std::fill(chunk.begin(), chunk.end(), static_cast<int16_t>(f + 1));
+            paced.PushPlayback(chunk.data(), chunk.size());
+            assert(paced.BufferedSamples() == 1680);
+            paced.PopReference(out.data(), out.size());
+            assert(out[0] == static_cast<int16_t>(f - 5));
+        }
+        assert(paced.GetStats().overflow_count == 0);
+        assert(paced.GetStats().underrun_count == 0);
+
+        // Simulate 200 ms AudioInputTask stall: backlog is strictly capped at 70 ms (newest 7 frames)!
+        for (int f = 56; f < 76; ++f) {
+            std::fill(chunk.begin(), chunk.end(), static_cast<int16_t>(f + 1));
+            paced.PushPlayback(chunk.data(), chunk.size());
+        }
+        assert(paced.BufferedSamples() == 1680);
+        assert(paced.GetStats().overflow_count > 0);
+        paced.PopReference(out.data(), out.size());
+        // Newest 7 frames are 70..76 -> oldest retained frame is 70 (value 70).
+        assert(out[0] == 70);
+
+        // Runtime delay increase (+20 ms = 480 samples) expands high-water to 90 ms (2160) without realloc.
+        paced.SetStartupDelaySamples(480);
+        assert(paced.capacity() == 2160);
+        assert(paced.backing_capacity() == 3840);
+    }
     std::printf("SoftwareAecRef host tests passed!\n");
     return 0;
 }
@@ -636,7 +677,101 @@ static void TestAntiCausalNegativeLagDetection() {
 int main() {
     TestCausalInvertedEchoAndErle();
     TestAntiCausalNegativeLagDetection();
+    {
+        // Test compact header formatting (< 120 bytes) and 30s NVS persist throttle.
+        constexpr int kSr = 24000;
+        std::vector<int16_t> sig;
+        GenerateModulatedSignal(sig, kSr, 2600);
+        SoftwareAecDiag diag;
+        const size_t chunk = 240;
+        char hdr[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
+        // Before 1st window completes, no NVS persist.
+        assert(!diag.TakePendingNvsSummary(500, 60, 30, hdr, sizeof(hdr)));
+        for (size_t pos = 0; pos < 24000; pos += chunk) {
+            diag.ObserveMicAndRef(sig.data() + pos, sig.data() + pos, chunk, kSr);
+        }
+        // First active window completes -> persists immediately.
+        assert(diag.TakePendingNvsSummary(1000, 60, 30, hdr, sizeof(hdr)));
+        std::string s(hdr);
+        assert(s.size() > 20 && s.size() < 120);
+        assert(s.find("erle=") == 0);
+        assert(s.find(";lag=") != std::string::npos);
+        assert(s.find(";gain=30") != std::string::npos);
+        assert(s.find(";buf=60") != std::string::npos);
+        // Same window does not re-persist.
+        assert(!diag.TakePendingNvsSummary(40000, 60, 30, hdr, sizeof(hdr)));
+        // Second active window completes -> throttled until >= 30000 ms elapsed.
+        for (size_t pos = 24000; pos < 48000; pos += chunk) {
+            diag.ObserveMicAndRef(sig.data() + pos, sig.data() + pos, chunk, kSr);
+        }
+        assert(!diag.TakePendingNvsSummary(30999, 60, 30, hdr, sizeof(hdr)));
+        assert(diag.TakePendingNvsSummary(31000, 60, 30, hdr, sizeof(hdr)));
+    }
     std::printf("SoftwareAecDiag host tests passed!\n");
+    return 0;
+}
+"""
+
+
+
+WAKE_THRESHOLD_POLICY_TEST_DRIVER = r"""
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+
+#include "wake_threshold_policy.h"
+
+int main() {
+    // Auto dual-threshold: factory default idle (0.0) + 0.52 playback with 500 ms hold.
+    WakeThresholdPolicy policy(/*config_idle=*/0.0f, /*config_playback=*/0.52f);
+
+    // 1. Quiet startup stays on factory default with no redundant emit.
+    auto d0 = policy.Update(false, 0);
+    assert(!d0.changed && d0.use_default && !d0.playback_mode);
+
+    // 2. Playback starts -> immediately drops to 0.52.
+    auto d1 = policy.Update(true, 100);
+    assert(d1.changed && !d1.use_default && d1.playback_mode);
+    assert(std::fabs(d1.threshold - 0.52f) < 0.001f);
+
+    // 3. Steady playback -> no chatter.
+    auto d2 = policy.Update(true, 132);
+    assert(!d2.changed && d2.playback_mode);
+
+    // 4. Playback stops -> holds 0.52 for 499 ms, restores factory default at 500 ms.
+    auto d3 = policy.Update(false, 631);  // 499 ms after 132
+    assert(!d3.changed && d3.playback_mode);
+    auto d4 = policy.Update(false, 632);  // 500 ms after 132
+    assert(d4.changed && d4.use_default && !d4.playback_mode);
+
+    // 5. Brief gap (< 500 ms) re-triggers playback without chatter.
+    auto d5 = policy.Update(true, 1000);
+    assert(d5.changed && std::fabs(d5.threshold - 0.52f) < 0.001f);
+    assert(!policy.Update(false, 1300).changed);  // 300 ms gap
+    assert(!policy.Update(true, 1350).changed);   // resumed -> hold resets!
+    assert(!policy.Update(false, 1849).changed);  // 499 ms after 1350 -> still playback
+    auto d6 = policy.Update(false, 1850);         // 500 ms after 1350 -> restored
+    assert(d6.changed && d6.use_default);
+
+    // 6. User override 0.58 -> idle=0.58, playback=min(0.58, 0.52)=0.52.
+    policy.SetUserOverride(0.58f);
+    auto d7 = policy.Update(false, 2000);
+    assert(d7.changed && !d7.use_default && std::fabs(d7.threshold - 0.58f) < 0.001f);
+    auto d8 = policy.Update(true, 2050);
+    assert(d8.changed && std::fabs(d8.threshold - 0.52f) < 0.001f);
+
+    // 7. User override 0.48 -> both idle and playback clamp to 0.48.
+    policy.SetUserOverride(0.48f);
+    auto d9 = policy.Update(true, 2100);
+    assert(d9.changed && std::fabs(d9.threshold - 0.48f) < 0.001f);
+    assert(!policy.Update(false, 2700).changed);  // idle is also 0.48, no redundant call!
+
+    // 8. Reset user override (0.0) -> restores factory default when idle.
+    policy.SetUserOverride(0.0f);
+    auto d10 = policy.Update(false, 2800);
+    assert(d10.changed && d10.use_default);
+
+    std::printf("WakeThresholdPolicy host tests passed!\n");
     return 0;
 }
 """
@@ -748,6 +883,41 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             )
             self.assertIn("SoftwareAecDiag host tests passed!", run_res.stdout)
 
+    def test_wake_threshold_policy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "test_wake_threshold_policy.cc"
+            exe = Path(tmpdir) / "test_wake_threshold_policy"
+            src.write_text(WAKE_THRESHOLD_POLICY_TEST_DRIVER, encoding="utf-8")
+
+            compile_res = subprocess.run(
+                [
+                    "g++",
+                    "-std=c++23",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{MAIN_DIR / 'audio' / 'engines'}",
+                    str(src),
+                    "-o",
+                    str(exe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                compile_res.returncode,
+                0,
+                f"g++ failed:\nstdout:\n{compile_res.stdout}\nstderr:\n{compile_res.stderr}",
+            )
+
+            run_res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode,
+                0,
+                f"test binary failed:\nstdout:\n{run_res.stdout}\nstderr:\n{run_res.stderr}",
+            )
+            self.assertIn("WakeThresholdPolicy host tests passed!", run_res.stdout)
+
     def test_ota_assets_policy(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -837,7 +1007,8 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertIn("aec_ref_.PopReference(", codec_cc)
         self.assertIn("SoftwareAecRef::InterleaveMicAndRef(", codec_cc)
         self.assertIn("aec_ref_.Reset()", codec_cc)
-        self.assertIn("kSoftwareAecMaxBufferMs = 320", codec_cc)
+        self.assertIn("kSoftwareAecBaseMaxBufferMs = 70", codec_cc)
+        self.assertIn("AUDIO_CODEC_DMA_FRAME_NUM", codec_cc)
         self.assertIn("aec_diag_.ObserveMicAndRef(", codec_cc)
         self.assertRegex(
             kconfig,
@@ -845,7 +1016,7 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         )
         self.assertRegex(
             kconfig,
-            r"config CORES3_INPUT_GAIN_DB[\s\S]*?default 24 if CORES3_SOFTWARE_AEC\b",
+            r"config CORES3_INPUT_GAIN_DB[\s\S]*?default 30 if CORES3_SOFTWARE_AEC\b",
         )
 
         afe_cc = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text(encoding="utf-8")
@@ -858,6 +1029,15 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")
         self.assertIn("self.audio_input.get_aec_diag", board_cc)
         self.assertIn("self.audio_input.set_aec_delay", board_cc)
+        self.assertIn("self.audio_input.set_wake_threshold", board_cc)
+        self.assertIn("config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT", kconfig)
+        self.assertRegex(
+            kconfig,
+            r"config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT[\s\S]*?default 52\b",
+        )
+        ota_cc = (MAIN_DIR / "ota.cc").read_text(encoding="utf-8")
+        self.assertIn("X-Aec-Diag", ota_cc)
+        self.assertIn("last_aec_diag", ota_cc)
 
         afe_src = (MAIN_DIR / "audio" / "engines" / "afe_audio_engine.cc").read_text(
             encoding="utf-8"

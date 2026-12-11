@@ -16,6 +16,7 @@
 #include <freertos/task.h>
 
 #include "audio_engine.h"
+#include "wake_threshold_policy.h"
 #include "wake_words/wake_word_audio_cache.h"
 
 class CustomWakeWord;
@@ -81,6 +82,7 @@ private:
     std::atomic<uint32_t> control_generation_{0};
     WakeDetector wake_detector_ = WakeDetector::kNone;
     const char* afe_aec_mode_name_ = "unknown";
+    WakeThresholdPolicy wake_threshold_policy_;
 
     std::unique_ptr<CustomWakeWord> custom_wake_word_;
     std::vector<std::string> wake_words_;
@@ -106,6 +108,7 @@ private:
     void UpdateAecState();
     void ApplyAfeControls();
     void ApplyPendingReset();
+    void UpdateWakeNetThreshold();
     void OutputRawAudio(const std::vector<int16_t>& data);
     void HandleWakeWordResult(const afe_fetch_result_t* result);
     void HandleVoiceResult(const afe_fetch_result_t* result);

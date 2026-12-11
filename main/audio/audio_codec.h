@@ -40,6 +40,9 @@ public:
     virtual void ObserveAfeOutput(const int16_t* /*samples*/, size_t /*count*/) {}
     virtual void UpdateAfeDiagState(bool /*aec_enabled*/, bool /*wakenet_enabled*/,
                                     const char* /*afe_mode*/) {}
+    virtual bool IsPlaybackReferenceActive() const { return false; }
+    virtual float GetWakeWordThresholdOverride() const { return 0.0f; }
+    virtual void OnPeriodicTick() {}
 
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }

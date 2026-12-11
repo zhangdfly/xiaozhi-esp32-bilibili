@@ -12,15 +12,13 @@
 // AEC loopback (shared I2S_NUM_0 24 kHz full-duplex TX->RX, zero clock drift).
 //
 // Design properties:
-// - Fixed-capacity ring buffer (zero dynamic allocation on real-time audio paths).
-// - Default startup_delay_samples = 0 keeps the digital reference strictly
-//   causal (mic echo arrives ~10-25 ms after Write() via I2S TX/RX DMA and
-//   acoustic propagation, squarely inside ESP-SR AEC's 128 ms causal window).
-//   Optional positive startup_delay_samples can still be tuned via Kconfig/MCP.
+// - Fixed backing buffer (zero dynamic allocation on real-time audio paths).
+// - Enforces a tight steady-state high-water limit (base_high_water + startup_delay,
+//   e.g. 70 ms = 60 ms I2S TX DMA depth + 10 ms jitter margin at delay=0) so a
+//   paused/transitioning AudioInputTask can NEVER build up stale 150-300 ms
+//   backlog that would push R anti-causally behind M.
 // - On underrun / playback stop, fills output with zeros (never replays stale
-//   samples) and re-arms startup delay only after idle_rearm_samples of silence
-//   so tiny mid-stream jitter never introduces phase shifts.
-// - On overflow (> capacity_samples), drops the oldest samples to cap latency.
+//   samples) and re-arms startup delay only after idle_rearm_samples of silence.
 class SoftwareAecRef {
 public:
     struct Stats {
@@ -32,11 +30,19 @@ public:
         bool is_idle = true;
     };
 
-    SoftwareAecRef(size_t capacity_samples, size_t startup_delay_samples, size_t idle_rearm_samples)
-        : capacity_(std::max<size_t>(1, capacity_samples)),
-          startup_delay_samples_(std::min(startup_delay_samples, capacity_)),
+    SoftwareAecRef(size_t high_water_samples, size_t startup_delay_samples,
+                   size_t idle_rearm_samples, size_t backing_capacity_samples = 0)
+        : backing_capacity_(
+              std::max<size_t>(1, backing_capacity_samples > 0
+                                      ? std::max(backing_capacity_samples, high_water_samples)
+                                      : high_water_samples)),
+          base_high_water_(std::max<size_t>(1, std::min(high_water_samples, backing_capacity_))),
+          startup_delay_samples_(std::min(startup_delay_samples, backing_capacity_)),
+          capacity_(backing_capacity_samples > 0
+                        ? std::min(backing_capacity_, base_high_water_ + startup_delay_samples_)
+                        : backing_capacity_),
           idle_rearm_samples_(std::max<size_t>(1, idle_rearm_samples)),
-          ring_(capacity_, 0) {}
+          ring_(backing_capacity_, 0) {}
 
     void Reset() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -49,7 +55,8 @@ public:
 
     void SetStartupDelaySamples(size_t startup_delay_samples) {
         std::lock_guard<std::mutex> lock(mutex_);
-        startup_delay_samples_ = std::min(startup_delay_samples, capacity_);
+        startup_delay_samples_ = std::min(startup_delay_samples, backing_capacity_);
+        capacity_ = std::min(backing_capacity_, base_high_water_ + startup_delay_samples_);
         read_pos_ = 0;
         write_pos_ = 0;
         count_ = 0;
@@ -79,12 +86,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         const size_t available = std::min(count, count_);
         if (available > 0) {
-            const size_t first = std::min(available, capacity_ - read_pos_);
+            const size_t first = std::min(available, backing_capacity_ - read_pos_);
             std::memcpy(out, ring_.data() + read_pos_, first * sizeof(int16_t));
             if (available > first) {
                 std::memcpy(out + first, ring_.data(), (available - first) * sizeof(int16_t));
             }
-            read_pos_ = (read_pos_ + available) % capacity_;
+            read_pos_ = (read_pos_ + available) % backing_capacity_;
             count_ -= available;
             empty_run_samples_ = 0;
         }
@@ -113,7 +120,12 @@ public:
         return idle_;
     }
 
-    size_t capacity() const { return capacity_; }
+    size_t capacity() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return capacity_;
+    }
+
+    size_t backing_capacity() const { return backing_capacity_; }
 
     size_t startup_delay_samples() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -146,7 +158,7 @@ public:
 private:
     void DropOldestLocked(size_t drop_count) {
         const size_t actual = std::min(drop_count, count_);
-        read_pos_ = (read_pos_ + actual) % capacity_;
+        read_pos_ = (read_pos_ + actual) % backing_capacity_;
         count_ -= actual;
         if (actual > 0) {
             ++overflow_count_;
@@ -158,24 +170,24 @@ private:
             return;
         }
         if (zeros >= capacity_) {
-            if (count_ > 0) {
+            if (count_ > 0 || zeros > capacity_) {
                 ++overflow_count_;
             }
-            std::fill(ring_.begin(), ring_.end(), 0);
+            std::memset(ring_.data(), 0, capacity_ * sizeof(int16_t));
             read_pos_ = 0;
-            write_pos_ = 0;
+            write_pos_ = capacity_ % backing_capacity_;
             count_ = capacity_;
             return;
         }
         if (count_ + zeros > capacity_) {
             DropOldestLocked(count_ + zeros - capacity_);
         }
-        const size_t first = std::min(zeros, capacity_ - write_pos_);
+        const size_t first = std::min(zeros, backing_capacity_ - write_pos_);
         std::memset(ring_.data() + write_pos_, 0, first * sizeof(int16_t));
         if (zeros > first) {
             std::memset(ring_.data(), 0, (zeros - first) * sizeof(int16_t));
         }
-        write_pos_ = (write_pos_ + zeros) % capacity_;
+        write_pos_ = (write_pos_ + zeros) % backing_capacity_;
         count_ += zeros;
     }
 
@@ -184,29 +196,30 @@ private:
             if (count > capacity_ || count_ > 0) {
                 ++overflow_count_;
             }
-            // Keep only the most recent capacity_ samples.
             const int16_t* tail = data + (count - capacity_);
             std::memcpy(ring_.data(), tail, capacity_ * sizeof(int16_t));
             read_pos_ = 0;
-            write_pos_ = 0;
+            write_pos_ = capacity_ % backing_capacity_;
             count_ = capacity_;
             return;
         }
         if (count_ + count > capacity_) {
             DropOldestLocked(count_ + count - capacity_);
         }
-        const size_t first = std::min(count, capacity_ - write_pos_);
+        const size_t first = std::min(count, backing_capacity_ - write_pos_);
         std::memcpy(ring_.data() + write_pos_, data, first * sizeof(int16_t));
         if (count > first) {
             std::memcpy(ring_.data(), data + first, (count - first) * sizeof(int16_t));
         }
-        write_pos_ = (write_pos_ + count) % capacity_;
+        write_pos_ = (write_pos_ + count) % backing_capacity_;
         count_ += count;
     }
 
     mutable std::mutex mutex_;
-    size_t capacity_ = 0;
+    size_t backing_capacity_ = 0;
+    size_t base_high_water_ = 0;
     size_t startup_delay_samples_ = 0;
+    size_t capacity_ = 0;
     size_t idle_rearm_samples_ = 0;
     std::vector<int16_t> ring_;
     size_t read_pos_ = 0;

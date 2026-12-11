@@ -3,6 +3,7 @@
 #include <driver/i2c_master.h>
 #include <driver/i2s_tdm.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include <algorithm>
 
@@ -13,10 +14,17 @@
 namespace {
 constexpr float kCoreS3MinInputGainDb = 0.0f;
 constexpr float kCoreS3MaxInputGainDb = 37.5f;
-constexpr size_t kSoftwareAecMaxBufferMs = 320;
+// Steady-state high-water = 60 ms I2S TX DMA depth + 10 ms jitter margin.
+// Backing capacity = 160 ms accommodates 0..80 ms runtime startup delay without realloc.
+constexpr size_t kSoftwareAecBaseMaxBufferMs = 70;
+constexpr size_t kSoftwareAecBackingMaxBufferMs = 160;
 constexpr size_t kSoftwareAecIdleRearmMs = 100;
 constexpr int kSoftwareAecMinDelayMs = 0;
 constexpr int kSoftwareAecMaxDelayMs = 80;
+constexpr int kWakeThresholdMinPct = 40;
+constexpr int kWakeThresholdMaxPct = 90;
+constexpr char kNvsWakeThresholdKey[] = "wake_thr_pct";
+static_assert(sizeof(kNvsWakeThresholdKey) - 1 <= 15, "NVS key must be <= 15 chars");
 #ifdef CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS
 constexpr size_t kSoftwareAecRefDelayMs = CONFIG_CORES3_SOFTWARE_AEC_REF_DELAY_MS;
 #else
@@ -28,9 +36,10 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
                                    int output_sample_rate, gpio_num_t mclk, gpio_num_t bclk,
                                    gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
                                    uint8_t aw88298_addr, uint8_t es7210_addr, bool input_reference)
-    : aec_ref_(static_cast<size_t>(output_sample_rate) * kSoftwareAecMaxBufferMs / 1000,
+    : aec_ref_(static_cast<size_t>(output_sample_rate) * kSoftwareAecBaseMaxBufferMs / 1000,
                static_cast<size_t>(output_sample_rate) * kSoftwareAecRefDelayMs / 1000,
-               static_cast<size_t>(output_sample_rate) * kSoftwareAecIdleRearmMs / 1000) {
+               static_cast<size_t>(output_sample_rate) * kSoftwareAecIdleRearmMs / 1000,
+               static_cast<size_t>(output_sample_rate) * kSoftwareAecBackingMaxBufferMs / 1000) {
     duplex_ = true;                              // 是否双工
     input_reference_ = input_reference;          // 是否使用参考输入，实现回声消除
     input_channels_ = input_reference_ ? 2 : 1;  // 输入通道数
@@ -204,8 +213,13 @@ void CoreS3AudioCodec::Start() {
     if (saved_delay >= kSoftwareAecMinDelayMs && saved_delay <= kSoftwareAecMaxDelayMs) {
         SetSoftwareAecDelayMs(saved_delay);
     }
-    ESP_LOGI(TAG, "CoreS3AudioCodec configured mic gain: %.1f dB, sw_aec_delay: %d ms", input_gain_,
-             GetSoftwareAecDelayMs());
+    int saved_thr_pct = settings.GetInt(kNvsWakeThresholdKey, 0);
+    if (saved_thr_pct >= kWakeThresholdMinPct && saved_thr_pct <= kWakeThresholdMaxPct) {
+        SetWakeWordThresholdOverride(static_cast<float>(saved_thr_pct) / 100.0f);
+    }
+    ESP_LOGI(TAG,
+             "CoreS3AudioCodec configured mic gain: %.1f dB, sw_aec_delay: %d ms, wake_thr: %d%%",
+             input_gain_, GetSoftwareAecDelayMs(), saved_thr_pct);
 }
 
 void CoreS3AudioCodec::ObserveAfeOutput(const int16_t* samples, size_t count) {
@@ -238,6 +252,39 @@ SoftwareAecRef::Stats CoreS3AudioCodec::GetAecRefStats() const { return aec_ref_
 
 SoftwareAecDiag::Snapshot CoreS3AudioCodec::GetAecDiagSnapshot() const {
     return aec_diag_.GetSnapshot();
+}
+
+bool CoreS3AudioCodec::IsPlaybackReferenceActive() const {
+    return output_enabled_ && !aec_ref_.IsIdle();
+}
+
+float CoreS3AudioCodec::GetWakeWordThresholdOverride() const {
+    return wake_threshold_override_.load(std::memory_order_relaxed);
+}
+
+void CoreS3AudioCodec::SetWakeWordThresholdOverride(float threshold) {
+    float clamped = 0.0f;
+    if (threshold > 0.0f) {
+        clamped =
+            std::clamp(threshold, kWakeThresholdMinPct / 100.0f, kWakeThresholdMaxPct / 100.0f);
+    }
+    wake_threshold_override_.store(clamped, std::memory_order_relaxed);
+}
+
+void CoreS3AudioCodec::OnPeriodicTick() {
+    char summary[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
+    {
+        std::lock_guard<std::mutex> lock(diag_persist_mutex_);
+        if (!diag_nvs_dirty_) {
+            return;
+        }
+        std::memcpy(summary, diag_nvs_buf_, sizeof(summary));
+        diag_nvs_dirty_ = false;
+    }
+    if (summary[0] != '\0') {
+        Settings settings("audio", true);
+        settings.SetString(SoftwareAecDiag::kNvsLastDiagKey, summary);
+    }
 }
 
 void CoreS3AudioCodec::SetOutputVolume(int volume) {
@@ -329,14 +376,15 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(
             esp_codec_dev_read(input_dev_, mic_read_buf_.data(), frames * sizeof(int16_t)));
         aec_ref_.PopReference(ref_read_buf_.data(), frames);
-        if (aec_diag_.ObserveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), frames,
-                                       input_sample_rate_)) {
+        const bool should_log = aec_diag_.ObserveMicAndRef(
+            mic_read_buf_.data(), ref_read_buf_.data(), frames, input_sample_rate_);
+        const auto r = aec_ref_.GetStats();
+        const int buf_ms = input_sample_rate_ > 0
+                               ? static_cast<int>(r.buffered_samples * 1000 /
+                                                  static_cast<size_t>(input_sample_rate_))
+                               : 0;
+        if (should_log) {
             const auto d = aec_diag_.GetSnapshot();
-            const auto r = aec_ref_.GetStats();
-            const int buf_ms = input_sample_rate_ > 0
-                                   ? static_cast<int>(r.buffered_samples * 1000 /
-                                                      static_cast<size_t>(input_sample_rate_))
-                                   : 0;
             ESP_LOGI(TAG,
                      "AEC diag: mic=%.0f peak=%u clip=%lu ref=%.0f out=%.0f erle=%.1fdB "
                      "lag=%dms(r=%.2f) buf=%dms ovf=%lu und=%lu delay=%dms aec=%d wn=%d mode=%s",
@@ -346,6 +394,14 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
                      static_cast<unsigned long>(r.overflow_count),
                      static_cast<unsigned long>(r.underrun_count), GetSoftwareAecDelayMs(),
                      d.aec_enabled ? 1 : 0, d.wakenet_enabled ? 1 : 0, d.afe_mode);
+        }
+        char summary[SoftwareAecDiag::kMaxCompactHeaderBytes] = {};
+        if (aec_diag_.TakePendingNvsSummary(esp_timer_get_time() / 1000, buf_ms,
+                                            static_cast<int>(input_gain_ + 0.5f), summary,
+                                            sizeof(summary))) {
+            std::lock_guard<std::mutex> lock(diag_persist_mutex_);
+            std::memcpy(diag_nvs_buf_, summary, sizeof(diag_nvs_buf_));
+            diag_nvs_dirty_ = true;
         }
         SoftwareAecRef::InterleaveMicAndRef(mic_read_buf_.data(), ref_read_buf_.data(), dest,
                                             frames);
@@ -358,16 +414,28 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
 }
 
 int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_ && samples > 0) {
-#if CONFIG_CORES3_SOFTWARE_AEC
-        if (input_reference_) {
-            // Push before blocking DMA write so reference stays strictly causal
-            // for both 20 ms Bilibili frames and 60 ms TTS frames.
-            aec_ref_.PushPlayback(data, static_cast<size_t>(samples));
-        }
-#endif
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    if (!output_enabled_ || samples <= 0) {
+        return samples;
     }
+#if CONFIG_CORES3_SOFTWARE_AEC
+    if (input_reference_) {
+        // Pace writes in 10 ms (AUDIO_CODEC_DMA_FRAME_NUM = 240 frames @ 24 kHz)
+        // sub-chunks and enqueue each chunk into aec_ref_ right after TX DMA
+        // accepts it. This locks steady-state ref depth to TX DMA (60..70 ms)
+        // across both 20 ms Bilibili and 60 ms TTS bursts and caps backlog at
+        // 70 ms so AudioInputTask pauses never cause anti-causal lag drift.
+        int offset = 0;
+        while (offset < samples && output_enabled_) {
+            const int chunk = std::min(samples - offset, AUDIO_CODEC_DMA_FRAME_NUM);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(
+                output_dev_, const_cast<int16_t*>(data + offset), chunk * sizeof(int16_t)));
+            aec_ref_.PushPlayback(data + offset, static_cast<size_t>(chunk));
+            offset += chunk;
+        }
+        return offset;
+    }
+#endif
+    ESP_ERROR_CHECK_WITHOUT_ABORT(
+        esp_codec_dev_write(output_dev_, const_cast<int16_t*>(data), samples * sizeof(int16_t)));
     return samples;
 }

@@ -366,6 +366,11 @@ private:
                 cJSON_AddBoolToObject(response, "wakenet_enabled", d.wakenet_enabled);
                 cJSON_AddStringToObject(response, "afe_mode", d.afe_mode);
                 cJSON_AddBoolToObject(response, "active_playback", d.active_playback);
+                cJSON_AddBoolToObject(response, "playback_ref_active",
+                                      codec->IsPlaybackReferenceActive());
+                cJSON_AddNumberToObject(
+                    response, "wake_threshold_override_pct",
+                    static_cast<int>(std::lround(codec->GetWakeWordThresholdOverride() * 100.0f)));
                 cJSON_AddNumberToObject(response, "active_windows", d.active_windows);
                 return ReturnValue(response);
             });
@@ -388,6 +393,32 @@ private:
                 }
                 cJSON_AddNumberToObject(response, "startup_delay_ms",
                                         codec->GetSoftwareAecDelayMs());
+                cJSON_AddBoolToObject(response, "persisted", true);
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_wake_threshold",
+            "Set optional WakeNet9 wake-word threshold override in percent (40-90; 0 restores "
+            "automatic dual-threshold mode: calibrated idle default + 52% playback barge-in). "
+            "Persisted in NVS and applied live.",
+            PropertyList({Property("threshold_percent", kPropertyTypeInteger, 0, 90)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                int pct = properties["threshold_percent"].value<int>();
+                if (pct != 0 && (pct < 40 || pct > 90)) {
+                    return std::unexpected(
+                        "threshold_percent must be 0 (auto) or between 40 and 90");
+                }
+                auto* codec = GetCoreS3AudioCodec();
+                codec->SetWakeWordThresholdOverride(pct == 0 ? 0.0f : pct / 100.0f);
+                Settings settings("audio", true);
+                settings.SetInt("wake_thr_pct", pct);
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate wake threshold status");
+                }
+                cJSON_AddNumberToObject(response, "threshold_percent", pct);
+                cJSON_AddBoolToObject(response, "auto_dual_threshold", pct == 0);
                 cJSON_AddBoolToObject(response, "persisted", true);
                 return ReturnValue(response);
             });

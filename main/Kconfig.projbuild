@@ -1035,6 +1035,18 @@ config AFE_WAKENET_THRESHOLD_PERCENT
         ESP-SR 2.4.6 overwrites wakenet_mode to DET_MODE_90 on 1-mic pipelines,
         so set_wakenet_threshold is the effective sensitivity control.
 
+config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT
+    int "WakeNet Detection Threshold During Active Playback (%)"
+    default 52
+    range 0 90
+    depends on USE_AFE_WAKE_WORD
+    help
+        Dynamic WakeNet9 threshold (%) applied inside AfeAudioEngine while the
+        speaker playback reference is active (music or TTS), with 500 ms release
+        hysteresis before restoring the idle threshold. 0 disables dynamic drop.
+        Default 52 (0.52) improves hands-free barge-in recall during playback
+        while keeping the quiet-room idle threshold at the calibrated default.
+
 choice AFE_AEC_MODE
     prompt "AFE AEC Mode"
     depends on USE_AUDIO_PROCESSOR
@@ -1317,7 +1329,7 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
 
     config CORES3_INPUT_GAIN_DB
         int "CoreS3 ES7210 Microphone Input Gain (dB)"
-        default 24 if CORES3_SOFTWARE_AEC
+        default 30 if CORES3_SOFTWARE_AEC
         default 35 if CORES3_CHILD_LISTENING_MODE
         default 30
         range 0 37

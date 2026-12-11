@@ -22,7 +22,22 @@ static constexpr bool kUseAfeForVoiceProcessing = true;
 static constexpr bool kUseAfeForVoiceProcessing = false;
 #endif
 
-AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
+AfeAudioEngine::AfeAudioEngine()
+    : wake_threshold_policy_(
+#if defined(CONFIG_AFE_WAKENET_THRESHOLD_PERCENT) && CONFIG_AFE_WAKENET_THRESHOLD_PERCENT > 0
+          CONFIG_AFE_WAKENET_THRESHOLD_PERCENT / 100.0f,
+#else
+          0.0f,
+#endif
+#if defined(CONFIG_AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT) && \
+    CONFIG_AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT > 0
+          CONFIG_AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT / 100.0f
+#else
+          0.0f
+#endif
+      ) {
+    event_group_ = xEventGroupCreate();
+}
 
 AfeAudioEngine::~AfeAudioEngine() {
     custom_wake_word_.reset();
@@ -235,14 +250,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     }
 
     if (wake_detector_ == WakeDetector::kWakeNet) {
-#if defined(CONFIG_AFE_WAKENET_THRESHOLD_PERCENT) && CONFIG_AFE_WAKENET_THRESHOLD_PERCENT > 0
-        if (afe_iface_->set_wakenet_threshold != nullptr) {
-            const float threshold =
-                std::clamp(CONFIG_AFE_WAKENET_THRESHOLD_PERCENT / 100.0f, 0.40f, 0.9999f);
-            const int ret = afe_iface_->set_wakenet_threshold(afe_data_, 1, threshold);
-            ESP_LOGI(TAG, "Applied WakeNet threshold %.2f (ret=%d)", threshold, ret);
-        }
-#endif
+        UpdateWakeNetThreshold();
         afe_iface_->disable_wakenet(afe_data_);
     }
     if (codec_->input_reference()) {
@@ -461,6 +469,31 @@ void AfeAudioEngine::ApplyAfeControls() {
     codec_->UpdateAfeDiagState(aec_active, (bits & kWakeWordEnabled) != 0, afe_aec_mode_name_);
 }
 
+void AfeAudioEngine::UpdateWakeNetThreshold() {
+    if (afe_iface_ == nullptr || afe_data_ == nullptr || codec_ == nullptr ||
+        wake_detector_ != WakeDetector::kWakeNet) {
+        return;
+    }
+    wake_threshold_policy_.SetUserOverride(codec_->GetWakeWordThresholdOverride());
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    const auto decision =
+        wake_threshold_policy_.Update(codec_->IsPlaybackReferenceActive(), now_ms);
+    if (!decision.changed) {
+        return;
+    }
+    if (decision.use_default) {
+        if (afe_iface_->reset_wakenet_threshold != nullptr) {
+            const int ret = afe_iface_->reset_wakenet_threshold(afe_data_, 1);
+            ESP_LOGI(TAG, "Restored WakeNet default threshold (playback=%d, ret=%d)",
+                     decision.playback_mode ? 1 : 0, ret);
+        }
+    } else if (afe_iface_->set_wakenet_threshold != nullptr) {
+        const int ret = afe_iface_->set_wakenet_threshold(afe_data_, 1, decision.threshold);
+        ESP_LOGI(TAG, "Set WakeNet threshold %.2f (playback=%d, ret=%d)", decision.threshold,
+                 decision.playback_mode ? 1 : 0, ret);
+    }
+}
+
 void AfeAudioEngine::ApplyPendingReset() {
     if (!reset_pending_.exchange(false)) {
         return;
@@ -483,6 +516,10 @@ void AfeAudioEngine::ProcessingTask() {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
             ApplyAfeControls();
+        }
+        if (wake_detector_ == WakeDetector::kWakeNet &&
+            (xEventGroupGetBits(event_group_) & kWakeWordEnabled) != 0) {
+            UpdateWakeNetThreshold();
         }
         const uint32_t generation = control_generation_.load();
         auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);

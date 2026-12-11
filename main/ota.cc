@@ -79,6 +79,13 @@ std::unique_ptr<Http> Ota::SetupHttp() {
             http->SetHeader("X-Assets-Sha256", assets_sha256);
         }
     }
+    {
+        Settings audio_settings("audio", false);
+        std::string aec_diag = audio_settings.GetString("last_aec_diag");
+        if (!aec_diag.empty() && aec_diag.size() < 120) {
+            http->SetHeader("X-Aec-Diag", aec_diag);
+        }
+    }
 
     return http;
 }

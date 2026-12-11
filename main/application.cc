@@ -331,8 +331,11 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
-            auto display = Board::GetInstance().GetDisplay();
-            display->UpdateStatusBar();
+            auto& board = Board::GetInstance();
+            board.GetDisplay()->UpdateStatusBar();
+            if (auto* codec = board.GetAudioCodec()) {
+                codec->OnPeriodicTick();
+            }
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
