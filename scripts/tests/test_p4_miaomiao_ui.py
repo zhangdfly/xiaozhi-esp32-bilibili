@@ -26,7 +26,8 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         self.assertIn("bilibili_playback_.IsActive()", idle_block)
         self.assertIn('display->SetEmotion("music")', idle_block)
         self.assertIn('display->SetEmotion(', idle_block)
-        self.assertIn('"neutral"', idle_block)
+        self.assertIn('"standby"', idle_block)
+        self.assertNotIn('"neutral"', idle_block)
 
         connecting_block = _extract_case_block(
             self.app_src, "case kDeviceStateConnecting:", "case kDeviceStateListening:"
@@ -52,7 +53,7 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
             "if (!bilibili_playback_.Start())",
         )
         self.assertIn("GetDeviceState() == kDeviceStateIdle", finished_block)
-        self.assertIn('board.GetDisplay()->SetEmotion("neutral");', finished_block)
+        self.assertIn('board.GetDisplay()->SetEmotion("standby");', finished_block)
 
         stop_match = re.search(
             r"bool Application::StopBilibiliPlayback\(\)\s*\{.*?\n\}",
@@ -62,7 +63,18 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         self.assertIsNotNone(stop_match, "Application::StopBilibiliPlayback not found")
         stop_block = stop_match.group(0)
         self.assertIn("GetDeviceState() == kDeviceStateIdle", stop_block)
-        self.assertIn('board.GetDisplay()->SetEmotion("neutral");', stop_block)
+        self.assertIn('board.GetDisplay()->SetEmotion("standby");', stop_block)
+
+    def test_dismiss_alert_restores_standby_or_music(self):
+        dismiss_match = re.search(
+            r"void Application::DismissAlert\(\)\s*\{.*?\n\}",
+            self.app_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(dismiss_match, "Application::DismissAlert not found")
+        dismiss_block = dismiss_match.group(0)
+        self.assertIn('"standby"', dismiss_block)
+        self.assertIn('"music"', dismiss_block)
 
     def test_lcd_display_set_emotion_falls_back_to_neutral_for_legacy_assets(self):
         set_emo_match = re.search(
