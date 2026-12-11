@@ -114,6 +114,7 @@ void Application::Initialize() {
             auto& board = Board::GetInstance();
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             board.GetDisplay()->SetChatMessage("assistant", ready.title.c_str());
+            board.GetDisplay()->SetEmotion("music");
             if (GetDeviceState() == kDeviceStateListening) {
                 SetDeviceState(kDeviceStateIdle);
             } else if (GetDeviceState() == kDeviceStateIdle &&
@@ -131,9 +132,14 @@ void Application::Initialize() {
             if (!error.empty()) {
                 board.GetDisplay()->ShowNotification(error.c_str(), 5000);
             }
-            if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle &&
-                (!protocol_ || !protocol_->IsAudioChannelOpened())) {
-                board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle) {
+                if (last_error_message_.empty()) {
+                    board.GetDisplay()->ClearChatMessages();
+                    board.GetDisplay()->SetEmotion("neutral");
+                }
+                if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+                    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+                }
             }
         });
     });
@@ -1175,21 +1181,31 @@ void Application::HandleStateChangedEvent() {
             // otherwise wipe the status, emotion, and chat message.
             if (last_error_message_.empty()) {
                 display->SetStatus(Lang::Strings::STANDBY);
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+                if (bilibili_playback_.IsActive()) {
+                    display->SetEmotion("music");
+                } else {
+                    display->ClearChatMessages();  // Clear messages first
+                    display->SetEmotion(
+                        "neutral");  // Then set emotion (wechat mode checks child count)
+                }
+#else
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
                     "neutral");  // Then set emotion (wechat mode checks child count)
+#endif
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
-            display->SetEmotion("neutral");
+            display->SetEmotion("thinking");
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
+            display->SetEmotion("listening");
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1332,9 +1348,15 @@ void Application::RegisterBilibiliTools() {
 
 bool Application::StopBilibiliPlayback() {
     bool had_active_playback = bilibili_playback_.Stop();
-    if (had_active_playback && GetDeviceState() == kDeviceStateIdle &&
-        (!protocol_ || !protocol_->IsAudioChannelOpened())) {
-        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (had_active_playback && GetDeviceState() == kDeviceStateIdle) {
+        auto& board = Board::GetInstance();
+        if (last_error_message_.empty()) {
+            board.GetDisplay()->ClearChatMessages();
+            board.GetDisplay()->SetEmotion("neutral");
+        }
+        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
     }
     return had_active_playback;
 }
