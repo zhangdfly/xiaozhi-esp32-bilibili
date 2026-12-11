@@ -1341,4 +1341,16 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
             linearly; live tunable via MCP self.audio_input.set_gain.
 endmenu
 
+config LVGL_GIF_MIN_FRAME_DELAY_MS
+    int "LVGL GIF minimum frame interval (ms, 0 = GIF native delay)"
+    default 300 if CORES3_CHILD_LISTENING_MODE
+    default 0
+    range 0 1000
+    help
+        Minimum interval in milliseconds between consecutive LvglGif frame
+        updates. Raising this (e.g. 300 ms on Quad PSRAM SPI LCD boards)
+        reduces Flash MMAP / PSRAM / SPI LCD bus contention during concurrent
+        audio playback and WakeNet/AEC processing. Set to 0 to honor every
+        GIF frame delay verbatim.
+
 endmenu

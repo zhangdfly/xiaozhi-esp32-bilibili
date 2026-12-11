@@ -271,6 +271,18 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         return false;
     }
 
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+    // Keep heavy PSRAM-backed SR-AEC/WakeNet9 processing on Core 1 so Core 0
+    // remains responsive for Wi-Fi, I2S DMA, Opus decode, and TLS audio ingest.
+    processing_task_ = xTaskCreateStaticPinnedToCore(
+        [](void* arg) {
+            auto* engine = static_cast<AfeAudioEngine*>(arg);
+            engine->ProcessingTask();
+            vTaskDelete(nullptr);
+        },
+        "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
+        processing_task_buffer_, 1);
+#else
     processing_task_ = xTaskCreateStatic(
         [](void* arg) {
             auto* engine = static_cast<AfeAudioEngine*>(arg);
@@ -279,6 +291,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         },
         "audio_afe", kProcessingTaskStackSize, this, 3, processing_task_stack_,
         processing_task_buffer_);
+#endif
     if (processing_task_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

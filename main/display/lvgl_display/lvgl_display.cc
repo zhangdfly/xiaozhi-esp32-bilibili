@@ -196,21 +196,20 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
     auto& board = Board::GetInstance();
     auto codec = board.GetAudioCodec();
 
-    // Update mute icon
-    {
+    if (mute_label_ == nullptr) {
+        return;
+    }
+
+    // Update mute icon only on state change to avoid 1 Hz lvgl_mux contention
+    // from the high-priority main task (priority inheritance would boost taskLVGL).
+    const bool should_mute = (codec->output_volume() == 0);
+    if (should_mute != muted_) {
         DisplayLockGuard lock(this);
         if (mute_label_ == nullptr) {
             return;
         }
-
-        // Update icon if mute state changes
-        if (codec->output_volume() == 0 && !muted_) {
-            muted_ = true;
-            lv_label_set_text(mute_label_, MATERIAL_SYMBOLS_VOLUME_OFF);
-        } else if (codec->output_volume() > 0 && muted_) {
-            muted_ = false;
-            lv_label_set_text(mute_label_, "");
-        }
+        muted_ = should_mute;
+        lv_label_set_text(mute_label_, muted_ ? MATERIAL_SYMBOLS_VOLUME_OFF : "");
     }
 
     // Update time — show HH:MM when idle; refresh immediately on state
@@ -258,26 +257,37 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
                                   : (battery_level >= 100 ? 7 : 1 + ((battery_level - 1) * 6 / 99));
             icon = levels[level_index];
         }
-        DisplayLockGuard lock(this);
-        if (battery_label_ != nullptr && battery_icon_ != icon) {
-            battery_icon_ = icon;
-            lv_label_set_text(battery_label_, battery_icon_);
-        }
+        const bool battery_changed = (battery_label_ != nullptr && battery_icon_ != icon);
+        const bool want_low_battery_popup =
+            !update_all && (strcmp(icon, MATERIAL_SYMBOLS_BATTERY_ANDROID_0) == 0) && discharging;
+        const bool popup_changed = (low_battery_popup_ != nullptr && !update_all &&
+                                    want_low_battery_popup != low_battery_popup_shown_);
+        if (battery_changed || popup_changed) {
+            DisplayLockGuard lock(this);
+            if (battery_label_ != nullptr && battery_icon_ != icon) {
+                battery_icon_ = icon;
+                lv_label_set_text(battery_label_, battery_icon_);
+            }
 
-        // Check low battery popup only when clock tick event is triggered
-        // Because when initializing, the battery level is not ready yet.
-        if (low_battery_popup_ != nullptr && !update_all) {
-            if (strcmp(icon, MATERIAL_SYMBOLS_BATTERY_ANDROID_0) == 0 && discharging) {
-                if (lv_obj_has_flag(low_battery_popup_,
-                                    LV_OBJ_FLAG_HIDDEN)) {  // Show if low battery popup is hidden
-                    lv_obj_remove_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
-                    app.Schedule([&app]() { app.PlaySound(Lang::Sounds::OGG_LOW_BATTERY); });
-                }
-            } else {
-                // Hide the low battery popup when the battery is not empty
-                if (!lv_obj_has_flag(low_battery_popup_,
-                                     LV_OBJ_FLAG_HIDDEN)) {  // Hide if low battery popup is shown
-                    lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+            // Check low battery popup only when clock tick event is triggered
+            // Because when initializing, the battery level is not ready yet.
+            if (low_battery_popup_ != nullptr && !update_all) {
+                if (want_low_battery_popup) {
+                    if (lv_obj_has_flag(
+                            low_battery_popup_,
+                            LV_OBJ_FLAG_HIDDEN)) {  // Show if low battery popup is hidden
+                        lv_obj_remove_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+                        app.Schedule([&app]() { app.PlaySound(Lang::Sounds::OGG_LOW_BATTERY); });
+                    }
+                    low_battery_popup_shown_ = true;
+                } else {
+                    // Hide the low battery popup when the battery is not empty
+                    if (!lv_obj_has_flag(
+                            low_battery_popup_,
+                            LV_OBJ_FLAG_HIDDEN)) {  // Hide if low battery popup is shown
+                        lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+                    }
+                    low_battery_popup_shown_ = false;
                 }
             }
         }

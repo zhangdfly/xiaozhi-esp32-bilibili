@@ -7,6 +7,7 @@
 #include <esp_log.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
+#include <freertos/task.h>
 #include <cstring>
 #include "assets/lang_config.h"
 
@@ -86,6 +87,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
     }
 
     error_occurred_ = false;
+    receive_task_priority_boosted_ = false;
 
     auto network = Board::GetInstance().GetNetwork();
     websocket_ = network->CreateWebSocket(1);
@@ -106,6 +108,13 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
 
     websocket_->OnData([this](const char* data, size_t len, bool binary) {
+        if (!receive_task_priority_boosted_) {
+            receive_task_priority_boosted_ = true;
+            constexpr UBaseType_t kWebsocketReceiveTaskPriority = 4;
+            if (uxTaskPriorityGet(nullptr) < kWebsocketReceiveTaskPriority) {
+                vTaskPrioritySet(nullptr, kWebsocketReceiveTaskPriority);
+            }
+        }
         if (binary) {
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
