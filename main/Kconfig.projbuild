@@ -988,9 +988,102 @@ config USE_AUDIO_PROCESSOR
     default y
     depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     help
-        Enable the shared AFE uplink path with AEC and VAD. Noise suppression
-        is not enabled because this project does not provide an NSNet model.
+        Enable the shared AFE uplink path with AEC and VAD. WebRTC noise
+        suppression and AFE AGC can optionally be enabled below.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config AFE_ENABLE_WEBRTC_NS
+    bool "Enable AFE WebRTC Noise Suppression"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Enable lightweight WebRTC noise suppression (ns_level=2) inside the
+        shared AFE pipeline without requiring an NSNet model in flash.
+        Helpful for reducing steady household noise (AC, fans) when capturing
+        soft or far-field speech; keep configurable for acoustic A/B testing.
+
+config AFE_ENABLE_AGC
+    bool "Enable AFE Automatic Gain Control (AGC)"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Enable AFE automatic gain control to normalize soft or far-field
+        speech toward the configured target level. When WakeNet is active,
+        ESP-SR uses WakeNet-guided AGC (AFE_AGC_MODE_WAKENET), estimating
+        volume gain from the detected wake word without amplifying idle noise.
+
+config AFE_AGC_TARGET_LEVEL_DBFS
+    int "AFE AGC Target Level (-dBFS)"
+    default 6
+    range 1 15
+    depends on AFE_ENABLE_AGC
+    help
+        Target output envelope level in -dBFS for AFE AGC (default 6 means
+        -6 dBFS, leaving headroom against clipping when paired with boosted
+        microphone analog gain; ESP-SR WakeNet AGC default is -9 dBFS).
+
+config AFE_WAKENET_THRESHOLD_PERCENT
+    int "WakeNet Detection Threshold Override (%)"
+    default 0
+    range 0 99
+    depends on USE_AFE_WAKE_WORD
+    help
+        Optional override for WakeNet detection threshold applied via
+        afe_iface->set_wakenet_threshold(afe_data, 1, threshold).
+        0 keeps the WakeNet model built-in default threshold; non-zero values
+        are mapped to percent (clamped to 0.40..0.9999; lower is more sensitive).
+        ESP-SR 2.4.6 overwrites wakenet_mode to DET_MODE_90 on 1-mic pipelines,
+        so set_wakenet_threshold is the effective sensitivity control.
+
+config AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT
+    int "WakeNet Detection Threshold During Active Playback (%)"
+    default 52
+    range 0 90
+    depends on USE_AFE_WAKE_WORD
+    help
+        Dynamic WakeNet9 threshold (%) applied inside AfeAudioEngine while the
+        speaker playback reference is active (music or TTS), with 500 ms release
+        hysteresis before restoring the idle threshold. 0 disables dynamic drop.
+        Default 52 (0.52) improves hands-free barge-in recall during playback
+        while keeping the quiet-room idle threshold at the calibrated default.
+
+choice AFE_AEC_MODE
+    prompt "AFE AEC Mode"
+    depends on USE_AUDIO_PROCESSOR
+    default AFE_AEC_MODE_FD_LOW_COST if USE_DEVICE_AEC
+    default AFE_AEC_MODE_SR_LOW_COST
+    help
+        Select the ESP-SR AFE/AEC operating mode when an input reference channel
+        is available.
+        - SR Low Cost (AFE_TYPE_SR + AEC_MODE_SR_LOW_COST, NLP_OFF): runs linear
+          adaptive echo cancellation only, preserving near-end wake-word speech
+          for hands-free WakeNet barge-in during music or TTS playback.
+        - FD Low Cost (AFE_TYPE_FD + AEC_MODE_FD_LOW_COST, NLP_ON): adds
+          nonlinear post-processing (NLP) for full-duplex uplink voice streaming.
+
+    config AFE_AEC_MODE_SR_LOW_COST
+        bool "SR Low Cost (linear AEC only, NLP off - best for wake-word barge-in)"
+    config AFE_AEC_MODE_FD_LOW_COST
+        bool "FD Low Cost (linear AEC + NLP - for full-duplex device AEC)"
+endchoice
+
+config AFE_AEC_FILTER_LENGTH
+    int "AFE AEC adaptive filter length (blocks of 32 ms at 16 kHz)"
+    default 4
+    range 1 8
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Number of 32 ms FFT blocks in the ESP-SR AEC3 linear adaptive filter
+        (default 4 = 128 ms causal echo window at 16 kHz).
+
+config AFE_AEC_NLP_LEVEL
+    int "AFE FD-AEC NLP level (0=NORMAL, 1=AGGR, 2=VERYAGGR)"
+    default 0
+    range 0 2
+    depends on AFE_AEC_MODE_FD_LOW_COST
+    help
+        Nonlinear post-processing aggressiveness when FD-AEC is active
+        (0=AEC_NLP_LEVEL_NORMAL, 1=AEC_NLP_LEVEL_AGGR, 2=AEC_NLP_LEVEL_VERYAGGR).
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
@@ -1169,6 +1262,83 @@ menu "TAIJIPAI_S3_CONFIG"
     default y
     help
         启动双声道
+endmenu
+
+menu "M5Stack CoreS3 Child Hands-Free Listening"
+    depends on BOARD_TYPE_M5STACK_CORE_S3
+
+    config CORES3_CHILD_LISTENING_MODE
+        bool "Enable CoreS3 child hands-free listening defaults"
+        default n
+        help
+            Enable child-friendly hands-free defaults for M5Stack CoreS3:
+            replaces accidental-prone short-tap chat toggling with a continuous
+            single-finger long-press (default 1500 ms) while keeping boot-time
+            short-tap Wi-Fi provisioning intact, and raises default ES7210
+            microphone gain from 30 dB to 35 dB (hardware step 34.5 dB).
+
+    choice CORES3_TOUCH_CHAT_MODE
+        prompt "CoreS3 Default Touchscreen Chat Trigger Mode"
+        default CORES3_TOUCH_CHAT_LONG_PRESS if CORES3_CHILD_LISTENING_MODE
+        default CORES3_TOUCH_CHAT_SHORT_TAP
+        help
+            Select the default touchscreen gesture used to trigger
+            ToggleChatState() during normal operation. Short-tap Wi-Fi
+            provisioning during kDeviceStateStarting is always preserved to
+            prevent lockout. Can also be overridden at runtime via NVS / MCP.
+
+        config CORES3_TOUCH_CHAT_SHORT_TAP
+            bool "Short tap (< 500 ms, legacy)"
+
+        config CORES3_TOUCH_CHAT_LONG_PRESS
+            bool "Continuous single-finger long press (anti-accidental touch)"
+
+        config CORES3_TOUCH_CHAT_DISABLED
+            bool "Disabled (voice wake only; boot Wi-Fi tap still enabled)"
+    endchoice
+
+    config CORES3_TOUCH_LONG_PRESS_MS
+        int "CoreS3 Long-Press Threshold (ms)"
+        default 1500
+        range 500 5000
+        help
+            Continuous single-finger hold duration in milliseconds required to
+            trigger ToggleChatState() when touchscreen mode is long_press.
+
+    config CORES3_SOFTWARE_AEC
+        bool "Enable CoreS3 software digital AEC loopback reference"
+        default y
+        help
+            Feed a software-buffered 24 kHz mono speaker playback reference into
+            the AFE "MR" input alongside ES7210 MIC1 so ESP-SR FD-AEC cancels
+            speaker echo during Bilibili music playback and AI speech for
+            hands-free WakeNet9 voice barge-in (CoreS3 lacks a hardware loopback
+            wire to ES7210).
+
+    config CORES3_SOFTWARE_AEC_REF_DELAY_MS
+        int "CoreS3 software AEC TX-to-RX startup delay alignment (ms)"
+        depends on CORES3_SOFTWARE_AEC
+        default 0
+        range 0 80
+        help
+            Optional leading silence pre-filled into the software AEC reference
+            ring on idle-to-playback transitions. Default 0 keeps the reference
+            strictly causal (mic echo arrives ~10-25 ms after Write() via shared
+            I2S TX/RX DMA and acoustic propagation, inside AEC's 128 ms window).
+            Also tunable at runtime via MCP self.audio_input.set_aec_delay.
+
+    config CORES3_INPUT_GAIN_DB
+        int "CoreS3 ES7210 Microphone Input Gain (dB)"
+        default 30 if CORES3_SOFTWARE_AEC
+        default 35 if CORES3_CHILD_LISTENING_MODE
+        default 30
+        range 0 37
+        help
+            Default ES7210 MIC1 analog gain in dB (hardware steps: 0..30 dB in
+            3 dB increments, 34.5 dB at 34..35, 36 dB at 36, 37.5 dB at 37).
+            With software AEC enabled, 28 (hardware step 27 dB) prevents AW88298
+            speaker playback from clipping ES7210 so adaptive AEC converges
+            linearly; live tunable via MCP self.audio_input.set_gain.
 endmenu
 
 endmenu

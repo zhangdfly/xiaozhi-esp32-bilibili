@@ -1,10 +1,15 @@
-#ifndef _BOX_AUDIO_CODEC_H
-#define _BOX_AUDIO_CODEC_H
+#ifndef _CORES3_AUDIO_CODEC_H
+#define _CORES3_AUDIO_CODEC_H
 
-#include "audio_codec.h"
-
+#include <driver/i2c_master.h>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
+
+#include <mutex>
+#include <vector>
+
+#include "audio_codec.h"
+#include "software_aec_ref.h"
 
 class CoreS3AudioCodec : public AudioCodec {
 private:
@@ -17,21 +22,32 @@ private:
 
     esp_codec_dev_handle_t output_dev_ = nullptr;
     esp_codec_dev_handle_t input_dev_ = nullptr;
+    std::mutex input_mutex_;
+    SoftwareAecRef aec_ref_;
+    std::vector<int16_t> mic_read_buf_;
+    std::vector<int16_t> ref_read_buf_;
 
-    void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din);
+    void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
+                              gpio_num_t din);
 
     virtual int Read(int16_t* dest, int samples) override;
     virtual int Write(const int16_t* data, int samples) override;
 
 public:
     CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
-        gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
-        uint8_t aw88298_addr, uint8_t es7210_addr, bool input_reference);
+                     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
+                     gpio_num_t din, uint8_t aw88298_addr, uint8_t es7210_addr,
+                     bool input_reference);
     virtual ~CoreS3AudioCodec();
 
+    virtual void Start() override;
     virtual void SetOutputVolume(int volume) override;
+    virtual void SetInputGain(float gain) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;
+
+    void SetSoftwareAecDelayMs(int delay_ms);
+    int GetSoftwareAecDelayMs() const;
 };
 
-#endif // _BOX_AUDIO_CODEC_H
+#endif  // _CORES3_AUDIO_CODEC_H

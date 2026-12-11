@@ -1,19 +1,27 @@
-#include "wifi_board.h"
-#include "cores3_audio_codec.h"
-#include "display/lcd_display.h"
-#include "application.h"
-#include "config.h"
-#include "power_save_timer.h"
-#include "i2c_device.h"
-#include "axp2101.h"
-
-#include <esp_log.h>
 #include <driver/i2c_master.h>
+#include <esp_lcd_ili9341.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
-#include <esp_lcd_ili9341.h>
+#include <esp_log.h>
 #include <esp_timer.h>
+
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#include "application.h"
+#include "audio/engines/wake_threshold_policy.h"
+#include "axp2101.h"
+#include "config.h"
+#include "cores3_audio_codec.h"
+#include "display/lcd_display.h"
 #include "esp_video.h"
+#include "i2c_device.h"
+#include "mcp_server.h"
+#include "power_save_timer.h"
+#include "settings.h"
+#include "touch_guard.h"
+#include "wifi_board.h"
 
 #define TAG "M5StackCoreS3Board"
 
@@ -41,7 +49,7 @@ public:
 
 class CustomBacklight : public Backlight {
 public:
-    CustomBacklight(Pmic *pmic) : pmic_(pmic) {}
+    CustomBacklight(Pmic* pmic) : pmic_(pmic) {}
 
     void SetBrightnessImpl(uint8_t brightness) override {
         pmic_->SetBrightness(target_brightness_);
@@ -49,7 +57,7 @@ public:
     }
 
 private:
-    Pmic *pmic_;
+    Pmic* pmic_;
 };
 
 class Aw9523 : public I2cDevice {
@@ -89,16 +97,14 @@ public:
         int x = -1;
         int y = -1;
     };
-    
+
     Ft6336(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr) {
         uint8_t chip_id = ReadReg(0xA3);
         ESP_LOGI(TAG, "Get chip ID: 0x%02X", chip_id);
         read_buffer_ = new uint8_t[6];
     }
 
-    ~Ft6336() {
-        delete[] read_buffer_;
-    }
+    ~Ft6336() { delete[] read_buffer_; }
 
     void UpdateTouchPoint() {
         ReadRegs(0x02, read_buffer_, 6);
@@ -107,9 +113,7 @@ public:
         tp_.y = ((read_buffer_[3] & 0x0F) << 8) | read_buffer_[4];
     }
 
-    inline const TouchPoint_t& GetTouchPoint() {
-        return tp_;
-    }
+    inline const TouchPoint_t& GetTouchPoint() { return tp_; }
 
 private:
     uint8_t* read_buffer_ = nullptr;
@@ -126,6 +130,7 @@ private:
     EspVideo* camera_;
     esp_timer_handle_t touchpad_timer_;
     PowerSaveTimer* power_save_timer_;
+    CoreS3TouchGuard touch_guard_;
 
     void InitializePowerSaveTimer() {
         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
@@ -137,9 +142,7 @@ private:
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness();
         });
-        power_save_timer_->OnShutdownRequest([this]() {
-            pmic_->PowerOff();
-        });
+        power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
         power_save_timer_->SetEnabled(true);
     }
 
@@ -153,9 +156,10 @@ private:
             .glitch_ignore_cnt = 7,
             .intr_priority = 0,
             .trans_queue_depth = 0,
-            .flags = {
-                .enable_internal_pullup = 1,
-            },
+            .flags =
+                {
+                    .enable_internal_pullup = 1,
+                },
         };
         ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_bus_cfg, &i2c_bus_));
     }
@@ -192,52 +196,244 @@ private:
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 
-    void PollTouchpad() {
-        static bool was_touched = false;
-        static int64_t touch_start_time = 0;
-        const int64_t TOUCH_THRESHOLD_MS = 500;  // 触摸时长阈值，超过500ms视为长按
-        
-        ft6336_->UpdateTouchPoint();
-        auto& touch_point = ft6336_->GetTouchPoint();
-        
-        // 检测触摸开始
-        if (touch_point.num > 0 && !was_touched) {
-            was_touched = true;
-            touch_start_time = esp_timer_get_time() / 1000; // 转换为毫秒
-        } 
-        // 检测触摸释放
-        else if (touch_point.num == 0 && was_touched) {
-            was_touched = false;
-            int64_t touch_duration = (esp_timer_get_time() / 1000) - touch_start_time;
-            
-            // 只有短触才触发
-            if (touch_duration < TOUCH_THRESHOLD_MS) {
-                auto& app = Application::GetInstance();
-                if (app.GetDeviceState() == kDeviceStateStarting) {
-                    EnterWifiConfigMode();
-                    return;
+    void InitializeTouchGuard() {
+#if CONFIG_CORES3_TOUCH_CHAT_DISABLED
+        TouchChatMode mode = TouchChatMode::kDisabled;
+#elif CONFIG_CORES3_TOUCH_CHAT_LONG_PRESS
+        TouchChatMode mode = TouchChatMode::kLongPress;
+#else
+        TouchChatMode mode = TouchChatMode::kShortTap;
+#endif
+
+#ifdef CONFIG_CORES3_TOUCH_LONG_PRESS_MS
+        int32_t long_press_ms = ClampCoreS3LongPressMs(CONFIG_CORES3_TOUCH_LONG_PRESS_MS);
+#else
+        int32_t long_press_ms = kCoreS3DefaultLongPressMs;
+#endif
+
+        Settings settings("cores3_touch", false);
+        std::string saved_mode = settings.GetString("touch_mode", "");
+        if (auto parsed = ParseTouchChatMode(saved_mode); parsed.has_value()) {
+            mode = *parsed;
+        }
+        int32_t saved_long_press_ms = settings.GetInt("long_press_ms", 0);
+        if (saved_long_press_ms > 0) {
+            long_press_ms = ClampCoreS3LongPressMs(saved_long_press_ms);
+        }
+
+        touch_guard_.SetMode(mode);
+        touch_guard_.SetLongPressMs(long_press_ms);
+        ESP_LOGI(TAG, "Touchpad guard initialized: mode=%s, long_press_ms=%ld",
+                 TouchChatModeToString(touch_guard_.GetMode()),
+                 static_cast<long>(touch_guard_.GetLongPressMs()));
+    }
+
+    cJSON* BuildTouchpadStatusJson() const {
+        cJSON* response = cJSON_CreateObject();
+        if (response == nullptr) {
+            return nullptr;
+        }
+        cJSON_AddStringToObject(response, "mode", TouchChatModeToString(touch_guard_.GetMode()));
+        cJSON_AddNumberToObject(response, "long_press_ms", touch_guard_.GetLongPressMs());
+        cJSON_AddBoolToObject(response, "boot_wifi_config_tap", true);
+        return response;
+    }
+
+    void InitializeTools() {
+        auto& mcp_server = McpServer::GetInstance();
+
+        mcp_server.AddTool("self.touchpad.get_mode",
+                           "Get the current CoreS3 touchscreen chat trigger mode "
+                           "(`long_press`, `disabled`, or `short_tap`) and long-press threshold.",
+                           PropertyList(), [this](const PropertyList&) -> ToolResult {
+                               cJSON* response = BuildTouchpadStatusJson();
+                               if (response == nullptr) {
+                                   return std::unexpected("Failed to allocate touchpad status");
+                               }
+                               return ReturnValue(response);
+                           });
+
+        mcp_server.AddTool(
+            "self.touchpad.set_mode",
+            "Set the CoreS3 touchscreen chat trigger mode to prevent accidental child touches.\n"
+            "Valid `mode` values: `long_press` (continuous single-finger hold), `disabled` (voice "
+            "wake only), or `short_tap` (legacy tap). Boot-time short tap for Wi-Fi provisioning "
+            "is always preserved. Only call when an adult explicitly requests changing touch mode.",
+            PropertyList(
+                {Property("mode", kPropertyTypeString),
+                 Property("long_press_ms", kPropertyTypeInteger, 0, 0, kCoreS3MaxLongPressMs)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                const auto& mode_str = properties["mode"].value<std::string>();
+                auto parsed_mode = ParseTouchChatMode(mode_str);
+                if (!parsed_mode.has_value()) {
+                    return std::unexpected(
+                        "Invalid touchpad mode: expected `long_press`, `disabled`, or `short_tap`");
                 }
+                int long_press_ms = properties["long_press_ms"].value<int>();
+                if (long_press_ms != 0 && (long_press_ms < kCoreS3MinLongPressMs ||
+                                           long_press_ms > kCoreS3MaxLongPressMs)) {
+                    return std::unexpected(
+                        "long_press_ms must be 0 (unchanged) or between 500 and 5000");
+                }
+
+                touch_guard_.SetMode(*parsed_mode);
+                if (long_press_ms >= kCoreS3MinLongPressMs) {
+                    touch_guard_.SetLongPressMs(long_press_ms);
+                }
+
+                Settings settings("cores3_touch", true);
+                settings.SetString("touch_mode", TouchChatModeToString(*parsed_mode));
+                settings.SetInt("long_press_ms", touch_guard_.GetLongPressMs());
+                ESP_LOGI(TAG, "Touchpad mode updated via MCP: mode=%s, long_press_ms=%ld",
+                         TouchChatModeToString(*parsed_mode),
+                         static_cast<long>(touch_guard_.GetLongPressMs()));
+
+                cJSON* response = BuildTouchpadStatusJson();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate touchpad status");
+                }
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool("self.audio_input.get_gain",
+                           "Get the current CoreS3 ES7210 microphone input gain in dB (0-37).",
+                           PropertyList(), [this](const PropertyList&) -> ToolResult {
+                               cJSON* response = cJSON_CreateObject();
+                               if (response == nullptr) {
+                                   return std::unexpected("Failed to allocate mic gain status");
+                               }
+                               cJSON_AddNumberToObject(
+                                   response, "gain_db",
+                                   static_cast<int>(std::lround(GetAudioCodec()->input_gain())));
+                               cJSON_AddNumberToObject(response, "min_db", 0);
+                               cJSON_AddNumberToObject(response, "max_db", 37);
+                               return ReturnValue(response);
+                           });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_gain",
+            "Set the CoreS3 ES7210 microphone input gain in dB (0-37; hardware steps above 30 dB "
+            "are 34.5 dB at 34-35, 36 dB at 36, and 37.5 dB at 37). Only adjust when an adult "
+            "explicitly asks to tune microphone sensitivity.",
+            PropertyList({Property("gain_db", kPropertyTypeInteger, 0, 37)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                int gain_db = properties["gain_db"].value<int>();
+                GetAudioCodec()->SetInputGain(static_cast<float>(gain_db));
+                Settings settings("audio", true);
+                settings.SetInt("input_gain_db", gain_db);
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate mic gain status");
+                }
+                cJSON_AddNumberToObject(response, "gain_db", gain_db);
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_aec_delay",
+            "Set the CoreS3 software AEC playback reference startup delay in ms (0-80, persisted "
+            "in NVS, applied immediately). Default is 0 ms (strictly causal). Only adjust when "
+            "tuning echo cancellation based on est_lag_ms.",
+            PropertyList({Property("delay_ms", kPropertyTypeInteger, 0, 80)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                int delay_ms = properties["delay_ms"].value<int>();
+                auto* codec = GetCoreS3AudioCodec();
+                codec->SetSoftwareAecDelayMs(delay_ms);
+                Settings settings("audio", true);
+                settings.SetInt("aec_delay_ms", delay_ms);
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate AEC delay status");
+                }
+                cJSON_AddNumberToObject(response, "startup_delay_ms",
+                                        codec->GetSoftwareAecDelayMs());
+                cJSON_AddBoolToObject(response, "persisted", true);
+                return ReturnValue(response);
+            });
+
+        mcp_server.AddTool(
+            "self.audio_input.set_wake_threshold",
+            "Set optional WakeNet9 wake-word threshold override in percent (40-90; 0 restores "
+            "automatic dual-threshold mode: calibrated idle default + 52% playback barge-in). "
+            "Persisted in NVS and applied live.",
+            PropertyList({Property("threshold_percent", kPropertyTypeInteger, 0, 90)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                int pct = properties["threshold_percent"].value<int>();
+                if (pct != 0 && (pct < 40 || pct > 90)) {
+                    return std::unexpected(
+                        "threshold_percent must be 0 (auto) or between 40 and 90");
+                }
+                WakeThresholdPolicy::SetGlobalOverride(pct == 0 ? 0.0f : pct / 100.0f);
+                Settings settings("audio", true);
+                settings.SetInt("wake_thr_pct", pct);
+                cJSON* response = cJSON_CreateObject();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate wake threshold status");
+                }
+                cJSON_AddNumberToObject(response, "threshold_percent", pct);
+                cJSON_AddBoolToObject(response, "auto_dual_threshold", pct == 0);
+                cJSON_AddBoolToObject(response, "persisted", true);
+                return ReturnValue(response);
+            });
+    }
+
+    void PollTouchpad() {
+        ft6336_->UpdateTouchPoint();
+        const auto& touch_point = ft6336_->GetTouchPoint();
+        auto& app = Application::GetInstance();
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        const bool is_starting = app.GetDeviceState() == kDeviceStateStarting;
+
+        switch (touch_guard_.Update(touch_point.num, now_ms, is_starting)) {
+            case TouchAction::kEnterWifiConfig:
+                ESP_LOGI(TAG, "Boot short tap detected, entering Wi-Fi config mode");
+                EnterWifiConfigMode();
+                break;
+            case TouchAction::kToggleChat:
+                ESP_LOGI(TAG, "Touchpad chat toggle triggered (mode=%s)",
+                         TouchChatModeToString(touch_guard_.GetMode()));
                 app.ToggleChatState();
+                break;
+            case TouchAction::kNotifyLongPressHint: {
+                const int32_t ms = touch_guard_.GetLongPressMs();
+                const int tenths = (ms + 50) / 100;
+                char hint[48];
+                if (tenths % 10 == 0) {
+                    std::snprintf(hint, sizeof(hint), "长按%d秒控制对话", tenths / 10);
+                } else {
+                    std::snprintf(hint, sizeof(hint), "长按%d.%d秒控制对话", tenths / 10,
+                                  tenths % 10);
+                }
+                std::string hint_str(hint);
+                app.Schedule([this, hint_str = std::move(hint_str)]() {
+                    if (auto* display = GetDisplay()) {
+                        display->ShowNotification(hint_str.c_str(), 1500);
+                    }
+                });
+                break;
             }
+            case TouchAction::kNone:
+                break;
         }
     }
 
     void InitializeFt6336TouchPad() {
         ESP_LOGI(TAG, "Init FT6336");
         ft6336_ = new Ft6336(i2c_bus_, 0x38);
-        
+
         // 创建定时器，20ms 间隔
         esp_timer_create_args_t timer_args = {
-            .callback = [](void* arg) {
-                M5StackCoreS3Board* board = (M5StackCoreS3Board*)arg;
-                board->PollTouchpad();
-            },
+            .callback =
+                [](void* arg) {
+                    M5StackCoreS3Board* board = (M5StackCoreS3Board*)arg;
+                    board->PollTouchpad();
+                },
             .arg = this,
             .dispatch_method = ESP_TIMER_TASK,
             .name = "touchpad_timer",
             .skip_unhandled_events = true,
         };
-        
+
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &touchpad_timer_));
         ESP_ERROR_CHECK(esp_timer_start_periodic(touchpad_timer_, 20 * 1000));
     }
@@ -276,7 +472,7 @@ private:
         panel_config.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR;
         panel_config.bits_per_pixel = 16;
         ESP_ERROR_CHECK(esp_lcd_new_panel_ili9341(panel_io, &panel_config, &panel));
-        
+
         esp_lcd_panel_reset(panel);
         aw9523_->ResetIli9342();
 
@@ -285,23 +481,25 @@ private:
         esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY);
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
 
-        display_ = new SpiLcdDisplay(panel_io, panel,
-                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                     DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                     DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
-     void InitializeCamera() {
+    void InitializeCamera() {
         static esp_cam_ctlr_dvp_pin_config_t dvp_pin_config = {
             .data_width = CAM_CTLR_DATA_WIDTH_8,
-            .data_io = {
-                [0] = CAMERA_PIN_D0,
-                [1] = CAMERA_PIN_D1,
-                [2] = CAMERA_PIN_D2,
-                [3] = CAMERA_PIN_D3,
-                [4] = CAMERA_PIN_D4,
-                [5] = CAMERA_PIN_D5,
-                [6] = CAMERA_PIN_D6,
-                [7] = CAMERA_PIN_D7,
-            },
+            .data_io =
+                {
+                    [0] = CAMERA_PIN_D0,
+                    [1] = CAMERA_PIN_D1,
+                    [2] = CAMERA_PIN_D2,
+                    [3] = CAMERA_PIN_D3,
+                    [4] = CAMERA_PIN_D4,
+                    [5] = CAMERA_PIN_D5,
+                    [6] = CAMERA_PIN_D6,
+                    [7] = CAMERA_PIN_D7,
+                },
             .vsync_io = CAMERA_PIN_VSYNC,
             .de_io = CAMERA_PIN_HREF,
             .pclk_io = CAMERA_PIN_PCLK,
@@ -339,34 +537,27 @@ public:
         InitializeSpi();
         InitializeIli9342Display();
         InitializeCamera();
+        InitializeTouchGuard();
         InitializeFt6336TouchPad();
+        InitializeTools();
         GetBacklight()->RestoreBrightness();
     }
 
-    virtual AudioCodec* GetAudioCodec() override {
-        static CoreS3AudioCodec audio_codec(i2c_bus_,
-            AUDIO_INPUT_SAMPLE_RATE,
-            AUDIO_OUTPUT_SAMPLE_RATE,
-            AUDIO_I2S_GPIO_MCLK,
-            AUDIO_I2S_GPIO_BCLK,
-            AUDIO_I2S_GPIO_WS,
-            AUDIO_I2S_GPIO_DOUT,
-            AUDIO_I2S_GPIO_DIN,
-            AUDIO_CODEC_AW88298_ADDR,
-            AUDIO_CODEC_ES7210_ADDR,
-            AUDIO_INPUT_REFERENCE);
+    CoreS3AudioCodec* GetCoreS3AudioCodec() {
+        static CoreS3AudioCodec audio_codec(
+            i2c_bus_, AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE, AUDIO_I2S_GPIO_MCLK,
+            AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
+            AUDIO_CODEC_AW88298_ADDR, AUDIO_CODEC_ES7210_ADDR, AUDIO_INPUT_REFERENCE);
         return &audio_codec;
     }
 
-    virtual Display* GetDisplay() override {
-        return display_;
-    }
+    virtual AudioCodec* GetAudioCodec() override { return GetCoreS3AudioCodec(); }
 
-    virtual Camera* GetCamera() override {
-        return camera_;
-    }
+    virtual Display* GetDisplay() override { return display_; }
 
-    virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
+    virtual Camera* GetCamera() override { return camera_; }
+
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         static bool last_discharging = false;
         charging = pmic_->IsCharging();
         discharging = pmic_->IsDischarging();
@@ -386,7 +577,7 @@ public:
         WifiBoard::SetPowerSaveLevel(level);
     }
 
-    virtual Backlight *GetBacklight() override {
+    virtual Backlight* GetBacklight() override {
         static CustomBacklight backlight(pmic_);
         return &backlight;
     }

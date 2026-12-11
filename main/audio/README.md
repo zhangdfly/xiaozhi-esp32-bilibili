@@ -19,9 +19,13 @@ that instance, so enabling both no longer creates two AFE pipelines. For custom
 MultiNet wake words, AFE fetch output is passed to `CustomWakeWord`; MultiNet is
 not created on the smaller targets.
 
-The AFE configuration currently uses `FD_LOW_COST` AEC with
-`AEC_NLP_LEVEL_VERYAGGR`. WebRTC/NSNet noise suppression is intentionally
-disabled because the project does not ship an NSNet model.
+When an input reference channel is provided, AFE defaults to `AFE_TYPE_SR` +
+`AEC_MODE_SR_LOW_COST` (`NLP_OFF`, 4 blocks = 128 ms) for wake-word barge-in or
+`AFE_TYPE_FD` + `AEC_MODE_FD_LOW_COST` when `CONFIG_USE_DEVICE_AEC` is enabled.
+Lightweight WebRTC noise suppression (`CONFIG_AFE_ENABLE_WEBRTC_NS`), AFE AGC
+(`CONFIG_AFE_ENABLE_AGC`, `AFE_AGC_MODE_WAKENET` with WakeNet), and dynamic
+dual-threshold WakeNet switching (`CONFIG_AFE_WAKENET_THRESHOLD_PERCENT` /
+`CONFIG_AFE_WAKENET_PLAYBACK_THRESHOLD_PERCENT`) are configurable via Kconfig.
 
 When wake-word audio upload is enabled, the most recent two seconds of PCM are
 stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same
