@@ -21,7 +21,7 @@ constexpr size_t kBufferedPacketCapacity = 128;
 constexpr size_t kReadHighWatermark = 64;
 constexpr size_t kReadyPacketCount = 8;
 constexpr uint32_t kMediaTaskStackSize = 10240;
-constexpr UBaseType_t kMediaTaskPriority = 1;
+constexpr UBaseType_t kMediaTaskPriority = 4;
 
 bool IsHttpsUrl(const std::string& url) { return url.compare(0, 8, "https://") == 0; }
 

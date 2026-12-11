@@ -132,14 +132,14 @@ void AudioService::Start() {
         },
         "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
 
-    /* Start the audio output task */
+    /* Start the audio output task (hard-deadline 10 ms I2S DMA refill) */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+        "audio_output", 2048 * 2, this, 6, &audio_output_task_handle_);
 #else
     /* Start the audio input task */
     xTaskCreate(
@@ -157,17 +157,18 @@ void AudioService::Start() {
             audio_service->AudioOutputTask();
             vTaskDelete(NULL);
         },
-        "audio_output", 2048, this, 4, &audio_output_task_handle_);
+        "audio_output", 2048, this, 6, &audio_output_task_handle_);
 #endif
 
-    /* Start the opus codec task */
+    /* Start the opus codec task (higher than audio_afe=3 and media_http/ws=4
+     * so audio_playback_queue_ never starves during concurrent AFE + GIF work) */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 2048 * 12, this, 5, &opus_codec_task_handle_);
 }
 
 void AudioService::Stop() {
@@ -625,6 +626,15 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
         } else {
+            const uint32_t dropped_total = ++debug_statistics_.decode_drop_count;
+            lock.unlock();
+            const int64_t now = esp_timer_get_time();
+            if (now - last_decode_drop_log_time_ >= 1000000) {
+                last_decode_drop_log_time_ = now;
+                ESP_LOGW(TAG, "Decode queue is full (%u), dropping packet (dropped %lu so far)",
+                         static_cast<unsigned>(MAX_DECODE_PACKETS_IN_QUEUE),
+                         static_cast<unsigned long>(dropped_total));
+            }
             return false;
         }
     }

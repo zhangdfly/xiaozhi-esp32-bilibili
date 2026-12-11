@@ -688,8 +688,15 @@ void Application::InitializeProtocol() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 #endif
         Schedule([this]() {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+            if (!bilibili_playback_.IsActive()) {
+                auto display = Board::GetInstance().GetDisplay();
+                display->SetChatMessage("system", "");
+            }
+#else
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
+#endif
             SetDeviceState(kDeviceStateIdle);
         });
     });
@@ -740,26 +747,29 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
-                    aborted_ = false;
-                    const bool entering_speaking =
-                        GetDeviceState() != kDeviceStateSpeaking &&
-                        state_machine_.CanTransitionTo(kDeviceStateSpeaking);
-                    bool decoder_reset = false;
+                // Transition synchronously on the receive task so immediate WSS
+                // binary pre-buffer frames following tts:start in the same TCP
+                // read buffer are never dropped or wiped by a deferred reset.
+                aborted_.store(false);
+                const bool entering_speaking = GetDeviceState() != kDeviceStateSpeaking &&
+                                               state_machine_.CanTransitionTo(kDeviceStateSpeaking);
+                bool decoder_reset = false;
 #if CONFIG_BILIBILI_AUDIO_ENABLED
-                    decoder_reset = bilibili_playback_.OnServerTtsStarted();
+                decoder_reset = bilibili_playback_.OnServerTtsStarted();
 #endif
-                    if (entering_speaking && !decoder_reset) {
-                        audio_service_.ResetDecoder();
-                    }
-                    SetDeviceState(kDeviceStateSpeaking);
-                });
+                if (entering_speaking && !decoder_reset) {
+                    audio_service_.ResetDecoder();
+                }
+                SetDeviceState(kDeviceStateSpeaking);
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
 #if CONFIG_BILIBILI_AUDIO_ENABLED
                         if (bilibili_playback_.IsActive()) {
                             bilibili_playback_.OnServerTtsStopped();
+                            if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                                protocol_->CloseAudioChannel();
+                            }
                             SetDeviceState(kDeviceStateIdle);
                             if (audio_service_.IsPlaybackIdle()) {
                                 bilibili_playback_.OnAudioOutputDrained();
