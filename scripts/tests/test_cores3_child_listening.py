@@ -1171,6 +1171,7 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "void HandleCancelListeningEvent();",
             "manual_listen_hold_active_",
             "pending_manual_listening_",
+            "audio_channel_generation_",
         ):
             self.assertIn(token, app_h)
 
@@ -1190,7 +1191,9 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "audio_service_.ResetDecoder()",
             "state == kDeviceStateListening",
             "state == kDeviceStateConnecting",
+            "Lang::Strings::PTT_CONNECTING",
             "Lang::Strings::PTT_LISTENING",
+            "audio_channel_generation_.fetch_add(1",
         ):
             self.assertIn(token, start_body, f"Missing token in HandleStartListeningEvent: {token}")
 
@@ -1204,6 +1207,7 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         self.assertIn("state == kDeviceStateConnecting", stop_body)
         self.assertIn("PopPacketFromSendQueue()", stop_body)
         self.assertIn("protocol_->SendStopListening()", stop_body)
+        self.assertNotIn("CloseAudioChannel(", stop_body)
 
         cancel_fn = re.search(
             r"void Application::HandleCancelListeningEvent\(\).*?\n\}\n",
@@ -1218,6 +1222,8 @@ class CoreS3ChildListeningTests(unittest.TestCase):
 
         zh_lang = (MAIN_DIR / "assets/locales/zh-CN/language.json").read_text(encoding="utf-8")
         en_lang = (MAIN_DIR / "assets/locales/en-US/language.json").read_text(encoding="utf-8")
+        self.assertIn('"PTT_CONNECTING": "正在连接，请按住…"', zh_lang)
+        self.assertIn('"PTT_CONNECTING":', en_lang)
         self.assertIn('"PTT_LISTENING": "按住说话中… 松开发送"', zh_lang)
         self.assertIn('"PTT_LISTENING":', en_lang)
 

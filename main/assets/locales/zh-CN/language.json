@@ -22,6 +22,7 @@
         "AMBIENT_CAPTURING": "采声中",
         "CONNECT_TO": "连接 ",
         "CONNECTING": "连接中...",
+        "PTT_CONNECTING": "正在连接，请按住…",
         "CONNECTED_TO": "已连接 ",
         "LISTENING": "聆听中...",
         "PTT_LISTENING": "按住说话中… 松开发送",

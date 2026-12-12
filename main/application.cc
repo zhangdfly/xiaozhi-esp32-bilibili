@@ -152,7 +152,7 @@ void Application::Initialize() {
             if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle) {
                 if (last_error_message_.empty()) {
                     board.GetDisplay()->ClearChatMessages();
-                    board.GetDisplay()->SetEmotion("standby");
+                    board.GetDisplay()->SetEmotion("sleepy");
                 }
                 if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
                     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -751,6 +751,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
         if (!ambient_silent_opening_.load(std::memory_order_acquire)) {
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         }
@@ -763,6 +764,8 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+        const bool closed_while_idle = (GetDeviceState() == kDeviceStateIdle);
+        const uint64_t closed_gen = audio_channel_generation_.load(std::memory_order_acquire);
 #if CONFIG_BILIBILI_AUDIO_ENABLED
         if (!bilibili_playback_.IsActive()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -770,15 +773,20 @@ void Application::InitializeProtocol() {
 #else
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 #endif
-        Schedule([this]() {
-            const bool was_idle = (GetDeviceState() == kDeviceStateIdle);
+        Schedule([this, closed_while_idle, closed_gen]() {
+            if (audio_channel_generation_.load(std::memory_order_acquire) != closed_gen) {
+                // A newer connect attempt or audio channel has already superseded this
+                // closed socket (e.g., ambient preemption immediately starting PTT).
+                return;
+            }
+            const bool currently_idle = (GetDeviceState() == kDeviceStateIdle);
             const auto ctx = BuildAmbientContext();
             AmbientActions ambient_actions;
             {
                 std::lock_guard<std::mutex> lock(ambient_mutex_);
                 ambient_actions = ambient_policy_.OnChannelClosed(NowMs(), ctx);
             }
-            if (was_idle) {
+            if (closed_while_idle || currently_idle) {
                 ApplyAmbientActions(ambient_actions);
                 return;
             }
@@ -1009,9 +1017,9 @@ void Application::DismissAlert() {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(GetIdleStatusText());
 #if CONFIG_BILIBILI_AUDIO_ENABLED
-        display->SetEmotion(bilibili_playback_.IsActive() ? "music" : "standby");
+        display->SetEmotion(bilibili_playback_.IsActive() ? "music" : "sleepy");
 #else
-        display->SetEmotion("standby");
+        display->SetEmotion("sleepy");
 #endif
         display->SetChatMessage("system", "");
     }
@@ -1074,6 +1082,7 @@ void Application::HandleToggleChatEvent() {
         AbortAmbientForPreemption();
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
+            audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
@@ -1162,25 +1171,31 @@ void Application::HandleStartListeningEvent() {
     if (state == kDeviceStateIdle) {
         AbortAmbientForPreemption();
         audio_service_.ClearSendQueue();
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (!protocol_->IsAudioChannelOpened()) {
-            SetDeviceState(kDeviceStateConnecting);
+            audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
             pending_manual_listening_ = true;
+            SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
             return;
         }
-        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         SetListeningMode(kListeningModeManualStop);
     } else if (state == kDeviceStateConnecting) {
         pending_manual_listening_ = true;
+        auto* display = Board::GetInstance().GetDisplay();
+        display->SetStatus(Lang::Strings::PTT_CONNECTING);
+        display->SetEmotion("listening");
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
         audio_service_.ClearSendQueue();
         if (!protocol_->IsAudioChannelOpened()) {
             audio_service_.ResetDecoder();
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
             SetDeviceState(kDeviceStateIdle);
-            SetDeviceState(kDeviceStateConnecting);
             pending_manual_listening_ = true;
+            SetDeviceState(kDeviceStateConnecting);
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
             return;
         }
@@ -1202,9 +1217,11 @@ void Application::HandleStartListeningEvent() {
         listening_mode_.store(kListeningModeManualStop);
         audio_service_.ClearSendQueue();
         if (!protocol_->IsAudioChannelOpened()) {
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
             SetDeviceState(kDeviceStateIdle);
-            SetDeviceState(kDeviceStateConnecting);
             pending_manual_listening_ = true;
+            SetDeviceState(kDeviceStateConnecting);
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
             return;
         }
@@ -1213,7 +1230,9 @@ void Application::HandleStartListeningEvent() {
             audio_service_.EnableVoiceProcessing(true);
         }
         ConfigureWakeWordForListening();
-        Board::GetInstance().GetDisplay()->SetStatus(Lang::Strings::PTT_LISTENING);
+        auto* display = Board::GetInstance().GetDisplay();
+        display->SetStatus(Lang::Strings::PTT_LISTENING);
+        display->SetEmotion("listening");
     }
 }
 
@@ -1238,15 +1257,14 @@ void Application::HandleStopListeningEvent() {
         SetDeviceState(kDeviceStateIdle);
     } else if (state == kDeviceStateListening) {
         audio_service_.EnableVoiceProcessing(false);
-        if (protocol_) {
-            if (protocol_->IsAudioChannelOpened()) {
-                // Flush any Opus packets already captured before finger release
-                // so the final syllable is delivered prior to listen:stop.
-                while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                    if (!protocol_->SendAudio(std::move(packet))) {
-                        audio_service_.ClearSendQueue();
-                        break;
-                    }
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            // Flush any Opus packets already captured before finger release
+            // so the final syllable is delivered prior to listen:stop, and keep
+            // the hot WebSocket open for the server reply and follow-up PTT turns.
+            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (!protocol_->SendAudio(std::move(packet))) {
+                    audio_service_.ClearSendQueue();
+                    break;
                 }
             }
             protocol_->SendStopListening();
@@ -1339,6 +1357,7 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
     // skipping this transition would silently drop the wake word invocation.
+    audio_channel_generation_.fetch_add(1, std::memory_order_acq_rel);
     if (!SetDeviceState(kDeviceStateConnecting)) {
         // Wake word detection was stopped by the detection itself; restore it
         // so the device does not become unresponsive to wake words.
@@ -1438,19 +1457,20 @@ void Application::HandleStateChangedEvent() {
                 } else {
                     display->ClearChatMessages();  // Clear messages first
                     display->SetEmotion(
-                        "standby");  // Then set emotion (wechat mode checks child count)
+                        "sleepy");  // Then set emotion (wechat mode checks child count)
                 }
 #else
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
-                    "standby");  // Then set emotion (wechat mode checks child count)
+                    "sleepy");  // Then set emotion (wechat mode checks child count)
 #endif
             }
             break;
         case kDeviceStateConnecting:
             SyncAmbientEnvironment();
-            display->SetStatus(Lang::Strings::CONNECTING);
-            display->SetEmotion("thinking");
+            display->SetStatus(pending_manual_listening_ ? Lang::Strings::PTT_CONNECTING
+                                                         : Lang::Strings::CONNECTING);
+            display->SetEmotion("listening");
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
@@ -1611,7 +1631,7 @@ bool Application::StopBilibiliPlayback() {
         auto& board = Board::GetInstance();
         if (last_error_message_.empty()) {
             board.GetDisplay()->ClearChatMessages();
-            board.GetDisplay()->SetEmotion("standby");
+            board.GetDisplay()->SetEmotion("sleepy");
         }
         if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
@@ -1990,6 +2010,7 @@ AmbientContext Application::BuildAmbientContext() const {
     ctx.channel_opened = protocol_ && protocol_->IsAudioChannelOpened();
     ctx.playback_idle = const_cast<AudioService&>(audio_service_).IsPlaybackIdle();
     ctx.voice_detected = audio_service_.IsVoiceDetected();
+    ctx.manual_listen_hold_active = manual_listen_hold_active_.load(std::memory_order_acquire);
     return ctx;
 }
 
@@ -2076,8 +2097,16 @@ void Application::ApplyAmbientActions(const AmbientActions& actions) {
     }
 
     if (actions.send_start_ambient && protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->SendStartListening(kListeningModeAmbient);
-        xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+        bool allow_ambient_start = false;
+        {
+            std::lock_guard<std::mutex> lock(ambient_mutex_);
+            allow_ambient_start = ambient_policy_.IsChannelOpenedByAmbient();
+        }
+        if (allow_ambient_start && GetDeviceState() == kDeviceStateIdle && !IsBilibiliActive() &&
+            !manual_listen_hold_active_.load(std::memory_order_acquire)) {
+            protocol_->SendStartListening(kListeningModeAmbient);
+            xEventGroupSetBits(event_group_, MAIN_EVENT_SEND_AUDIO);
+        }
     }
 
     if (actions.send_stop_listening && protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -2156,15 +2185,30 @@ void Application::ContinueAmbientOpenAudioChannel() {
         }
     }
 
-    bool opened = false;
-    if (protocol_ && GetDeviceState() == kDeviceStateIdle && !IsBilibiliActive()) {
-        if (protocol_->IsAudioChannelOpened()) {
-            opened = true;
-        } else {
-            ambient_silent_opening_.store(true, std::memory_order_release);
-            opened = protocol_->OpenAudioChannel();
-            ambient_silent_opening_.store(false, std::memory_order_release);
+    auto has_pending_preemption = [this]() {
+        if (manual_listen_hold_active_.load(std::memory_order_acquire)) {
+            return true;
         }
+        const EventBits_t pending = xEventGroupGetBits(event_group_);
+        return (pending & (MAIN_EVENT_START_LISTENING | MAIN_EVENT_TOGGLE_CHAT |
+                           MAIN_EVENT_WAKE_WORD_DETECTED)) != 0;
+    };
+
+    if (!protocol_ || GetDeviceState() != kDeviceStateIdle || IsBilibiliActive() ||
+        protocol_->IsAudioChannelOpened() || has_pending_preemption()) {
+        AbortAmbientForPreemption();
+        return;
+    }
+
+    ambient_silent_opening_.store(true, std::memory_order_release);
+    const bool opened = protocol_->OpenAudioChannel();
+    ambient_silent_opening_.store(false, std::memory_order_release);
+
+    if (has_pending_preemption()) {
+        // A higher-priority PTT / wake-word / chat toggle arrived during the
+        // silent WSS handshake; hand off the freshly opened socket cleanly at 0 ms.
+        AbortAmbientForPreemption();
+        return;
     }
 
     const auto ctx = BuildAmbientContext();
@@ -2188,7 +2232,7 @@ void Application::HandleAmbientServerMessage(const std::string& action, const st
     if (actions.wake_device) {
         // Transition synchronously on the receive thread (matching tts:start) so
         // immediate stt + tts:start + TTS binary pre-buffer frames are never dropped
-        // and the empty cat-bed standby.gif exits immediately without repetition.
+        // and the napping cat sleepy.gif exits immediately without repetition.
         audio_service_.SetAmbientStreaming(false, true);
         audio_service_.EnableAmbientMonitoring(false);
         aborted_.store(false);
