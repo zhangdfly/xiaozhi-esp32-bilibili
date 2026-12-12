@@ -198,54 +198,108 @@ private:
     }
 
     void InitializeTouchGuard() {
+        static_assert(kCoreS3IdleExternalChannelGraceMs == kAmbientDefaultIdleExternalChannelGraceMs,
+                      "CoreS3 default idle external channel grace must match AmbientListenPolicy");
+        static_assert(kCoreS3PttIdleExternalChannelGraceMs == kAmbientPttIdleExternalChannelGraceMs,
+                      "CoreS3 PTT idle external channel grace must match AmbientListenPolicy");
+
 #if CONFIG_CORES3_TOUCH_CHAT_DISABLED
-        TouchChatMode mode = TouchChatMode::kDisabled;
+        constexpr TouchChatMode kCompileDefaultMode = TouchChatMode::kDisabled;
 #elif CONFIG_CORES3_TOUCH_CHAT_LONG_PRESS
-        TouchChatMode mode = TouchChatMode::kLongPress;
+        constexpr TouchChatMode kCompileDefaultMode = TouchChatMode::kLongPress;
 #elif CONFIG_CORES3_TOUCH_CHAT_SHORT_TAP
-        TouchChatMode mode = TouchChatMode::kShortTap;
+        constexpr TouchChatMode kCompileDefaultMode = TouchChatMode::kShortTap;
 #elif CONFIG_CORES3_TOUCH_CHAT_PUSH_TO_TALK
-        TouchChatMode mode = TouchChatMode::kPushToTalk;
+        constexpr TouchChatMode kCompileDefaultMode = TouchChatMode::kPushToTalk;
 #else
-        TouchChatMode mode = TouchChatMode::kMusicInterruptOnly;
+        constexpr TouchChatMode kCompileDefaultMode = TouchChatMode::kMusicInterruptOnly;
 #endif
 
 #ifdef CONFIG_CORES3_TOUCH_LONG_PRESS_MS
-        int32_t long_press_ms = ClampCoreS3LongPressMs(CONFIG_CORES3_TOUCH_LONG_PRESS_MS);
+        constexpr int32_t kCompileDefaultLongPressMs =
+            ClampCoreS3LongPressMs(CONFIG_CORES3_TOUCH_LONG_PRESS_MS);
 #else
-        int32_t long_press_ms = kCoreS3DefaultLongPressMs;
+        constexpr int32_t kCompileDefaultLongPressMs = kCoreS3DefaultLongPressMs;
 #endif
-        int32_t edge_margin_x = kCoreS3DefaultEdgeMarginX;
-        int32_t edge_margin_y = kCoreS3DefaultEdgeMarginY;
 
-        Settings settings("cores3_touch", false);
-        std::string saved_mode = settings.GetString("touch_mode", "");
-        if (auto parsed = ParseTouchChatMode(saved_mode); parsed.has_value()) {
-            mode = *parsed;
-        }
-        int32_t saved_long_press_ms = settings.GetInt("long_press_ms", 0);
-        if (saved_long_press_ms > 0) {
-            long_press_ms = ClampCoreS3LongPressMs(saved_long_press_ms);
-        }
-        int32_t saved_edge_margin_x = settings.GetInt("edge_margin_x", -1);
-        if (saved_edge_margin_x >= 0) {
-            edge_margin_x = ClampCoreS3EdgeMarginX(saved_edge_margin_x);
-        }
-        int32_t saved_edge_margin_y = settings.GetInt("edge_margin_y", -1);
-        if (saved_edge_margin_y >= 0) {
-            edge_margin_y = ClampCoreS3EdgeMarginY(saved_edge_margin_y);
+#if CONFIG_CORES3_DEFAULT_AMBIENT_WAKE
+        constexpr bool kDefaultAmbientWakeEnabled = true;
+#else
+        constexpr bool kDefaultAmbientWakeEnabled = false;
+#endif
+
+        std::string saved_mode;
+        CoreS3PersistedTouchConfig persisted;
+        {
+            Settings settings("cores3_touch", false);
+            persisted.saved_version = settings.GetInt(kCoreS3TouchConfigVersionKey, 0);
+            saved_mode = settings.GetString("touch_mode", "");
+            persisted.saved_mode = saved_mode;
+            persisted.saved_long_press_ms = settings.GetInt("long_press_ms", 0);
+            persisted.saved_edge_margin_x = settings.GetInt("edge_margin_x", -1);
+            persisted.saved_edge_margin_y = settings.GetInt("edge_margin_y", -1);
         }
 
-        touch_guard_.SetMode(mode);
-        touch_guard_.SetLongPressMs(long_press_ms);
-        touch_guard_.SetEdgeMarginX(edge_margin_x);
-        touch_guard_.SetEdgeMarginY(edge_margin_y);
+        const auto resolved = ResolveCoreS3TouchConfig(
+            persisted, kCompileDefaultMode, kCompileDefaultLongPressMs, kDefaultAmbientWakeEnabled);
+
+        if (resolved.migrated) {
+            {
+                Settings settings("cores3_touch", true);
+                settings.SetString("touch_mode", TouchChatModeToString(resolved.mode));
+                settings.SetInt("long_press_ms", resolved.long_press_ms);
+                settings.SetInt("edge_margin_x", resolved.edge_margin_x);
+                settings.SetInt("edge_margin_y", resolved.edge_margin_y);
+                settings.SetInt(kCoreS3TouchConfigVersionKey, resolved.config_version);
+            }
+            ESP_LOGI(TAG,
+                     "Migrated cores3_touch NVS config (ver %ld -> %ld): legacy_mode=%s "
+                     "legacy_margin=%ldx%ld -> mode=%s, long_press_ms=%ld, edge_margin=%ldx%ld",
+                     static_cast<long>(persisted.saved_version),
+                     static_cast<long>(resolved.config_version),
+                     saved_mode.empty() ? "<unset>" : saved_mode.c_str(),
+                     static_cast<long>(persisted.saved_edge_margin_x),
+                     static_cast<long>(persisted.saved_edge_margin_y),
+                     TouchChatModeToString(resolved.mode),
+                     static_cast<long>(resolved.long_press_ms),
+                     static_cast<long>(resolved.edge_margin_x),
+                     static_cast<long>(resolved.edge_margin_y));
+
+            if (resolved.should_sync_default_ambient_wake) {
+                Settings audio_settings("audio", true);
+                const std::string prev_ambient = audio_settings.GetString("ambient_mode", "");
+                if (prev_ambient != "ambient_wake") {
+                    audio_settings.SetString("ambient_mode", "ambient_wake");
+                    ESP_LOGI(TAG,
+                             "Synced audio/ambient_mode NVS (%s -> ambient_wake) during "
+                             "touch_cfg_ver=%ld migration",
+                             prev_ambient.empty() ? "<unset>" : prev_ambient.c_str(),
+                             static_cast<long>(resolved.config_version));
+                } else {
+                    ESP_LOGI(TAG,
+                             "Confirmed audio/ambient_mode NVS is ambient_wake during "
+                             "touch_cfg_ver=%ld migration",
+                             static_cast<long>(resolved.config_version));
+                }
+            }
+        }
+
+        touch_guard_.SetMode(resolved.mode);
+        touch_guard_.SetLongPressMs(resolved.long_press_ms);
+        touch_guard_.SetEdgeMarginX(resolved.edge_margin_x);
+        touch_guard_.SetEdgeMarginY(resolved.edge_margin_y);
+        Application::GetInstance().SetIdleExternalChannelGraceMs(
+            ResolveCoreS3IdleExternalChannelGraceMs(touch_guard_.GetMode()));
         ESP_LOGI(TAG,
-                 "Touchpad guard initialized: mode=%s, long_press_ms=%ld, edge_margin=%ldx%ld",
+                 "Touchpad guard initialized: mode=%s, cfg_ver=%ld, long_press_ms=%ld, "
+                 "edge_margin=%ldx%ld, idle_ext_grace_ms=%lld",
                  TouchChatModeToString(touch_guard_.GetMode()),
+                 static_cast<long>(resolved.config_version),
                  static_cast<long>(touch_guard_.GetLongPressMs()),
                  static_cast<long>(touch_guard_.GetEdgeMarginX()),
-                 static_cast<long>(touch_guard_.GetEdgeMarginY()));
+                 static_cast<long>(touch_guard_.GetEdgeMarginY()),
+                 static_cast<long long>(
+                     ResolveCoreS3IdleExternalChannelGraceMs(touch_guard_.GetMode())));
     }
 
     void InitializeAmbientMode() {
@@ -297,6 +351,7 @@ private:
         cJSON_AddNumberToObject(response, "max_hold_ms", CoreS3TouchGuard::GetPttMaxHoldMs());
         cJSON_AddNumberToObject(response, "screen_width", touch_guard_.GetScreenWidth());
         cJSON_AddNumberToObject(response, "screen_height", touch_guard_.GetScreenHeight());
+        cJSON_AddNumberToObject(response, "config_version", kCoreS3TouchConfigVersion);
         cJSON_AddBoolToObject(response, "boot_wifi_config_tap", true);
         return response;
     }
@@ -371,18 +426,26 @@ private:
                     touch_guard_.SetEdgeMarginY(edge_margin_y);
                 }
 
-                Settings settings("cores3_touch", true);
-                settings.SetString("touch_mode", TouchChatModeToString(*parsed_mode));
-                settings.SetInt("long_press_ms", touch_guard_.GetLongPressMs());
-                settings.SetInt("edge_margin_x", touch_guard_.GetEdgeMarginX());
-                settings.SetInt("edge_margin_y", touch_guard_.GetEdgeMarginY());
+                {
+                    Settings settings("cores3_touch", true);
+                    settings.SetString("touch_mode", TouchChatModeToString(*parsed_mode));
+                    settings.SetInt("long_press_ms", touch_guard_.GetLongPressMs());
+                    settings.SetInt("edge_margin_x", touch_guard_.GetEdgeMarginX());
+                    settings.SetInt("edge_margin_y", touch_guard_.GetEdgeMarginY());
+                    settings.SetInt(kCoreS3TouchConfigVersionKey, kCoreS3TouchConfigVersion);
+                }
+                Application::GetInstance().SetIdleExternalChannelGraceMs(
+                    ResolveCoreS3IdleExternalChannelGraceMs(*parsed_mode));
                 ESP_LOGI(TAG,
-                         "Touchpad mode updated via MCP: mode=%s, long_press_ms=%ld, "
-                         "edge_margin=%ldx%ld",
+                         "Touchpad mode updated via MCP: mode=%s, cfg_ver=%ld, long_press_ms=%ld, "
+                         "edge_margin=%ldx%ld, idle_ext_grace_ms=%lld",
                          TouchChatModeToString(*parsed_mode),
+                         static_cast<long>(kCoreS3TouchConfigVersion),
                          static_cast<long>(touch_guard_.GetLongPressMs()),
                          static_cast<long>(touch_guard_.GetEdgeMarginX()),
-                         static_cast<long>(touch_guard_.GetEdgeMarginY()));
+                         static_cast<long>(touch_guard_.GetEdgeMarginY()),
+                         static_cast<long long>(
+                             ResolveCoreS3IdleExternalChannelGraceMs(*parsed_mode)));
 
                 cJSON* response = BuildTouchpadStatusJson();
                 if (response == nullptr) {

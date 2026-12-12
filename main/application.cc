@@ -308,6 +308,9 @@ void Application::Run() {
 #if CONFIG_BILIBILI_AUDIO_ENABLED
                 bilibili_playback_.OnAudioOutputDrained();
 #endif
+                if (GetDeviceState() == kDeviceStateIdle) {
+                    SyncAmbientEnvironment();
+                }
             }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
@@ -2108,7 +2111,10 @@ void Application::OnMcpToolCallStarted() {
         std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
         idle_emotion_policy_.OnMcpToolCallStarted(NowMs());
     }
-    Schedule([this]() { RefreshIdleEmotion(/*force=*/false); });
+    Schedule([this]() {
+        SyncAmbientEnvironment();
+        RefreshIdleEmotion(/*force=*/false);
+    });
 }
 
 void Application::OnMcpToolCallFinished() {
@@ -2117,7 +2123,14 @@ void Application::OnMcpToolCallFinished() {
         std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
         idle_emotion_policy_.OnMcpToolCallFinished(NowMs(), channel_opened);
     }
-    Schedule([this]() { RefreshIdleEmotion(/*force=*/false); });
+    Schedule([this]() {
+        SyncAmbientEnvironment();
+        RefreshIdleEmotion(/*force=*/false);
+    });
+}
+
+void Application::SetIdleExternalChannelGraceMs(int64_t grace_ms) {
+    idle_external_channel_grace_ms_.store(grace_ms, std::memory_order_release);
 }
 
 AmbientContext Application::BuildAmbientContext() const {
@@ -2129,6 +2142,10 @@ AmbientContext Application::BuildAmbientContext() const {
     ctx.playback_idle = const_cast<AudioService&>(audio_service_).IsPlaybackIdle();
     ctx.voice_detected = audio_service_.IsVoiceDetected();
     ctx.manual_listen_hold_active = manual_listen_hold_active_.load(std::memory_order_acquire);
+    ctx.idle_busy = IsIdleBusy();
+    ctx.idle_external_channel_grace_ms =
+        idle_external_channel_grace_ms_.load(std::memory_order_acquire);
+    ctx.ambient_onset_has_energy = audio_service_.HasAmbientOnsetEnergy();
     return ctx;
 }
 
@@ -2225,6 +2242,21 @@ void Application::ApplyAmbientActions(const AmbientActions& actions) {
         ESP_LOGI(TAG, "Ambient listening timer expired; auto-reverted to off");
     }
 
+    bool monitoring_applied = false;
+    if (actions.update_monitoring) {
+        bool want_monitoring = false;
+        {
+            std::lock_guard<std::mutex> lock(ambient_mutex_);
+            want_monitoring = ambient_policy_.IsMonitoringDesired();
+        }
+        if (want_monitoring) {
+            // Enable monitoring BEFORE SetAmbientStreaming(true) so ambient capture
+            // never silently no-ops if monitoring and streaming activate together.
+            audio_service_.EnableAmbientMonitoring(true);
+            monitoring_applied = true;
+        }
+    }
+
     if (actions.start_audio_capture) {
         audio_service_.SetAmbientStreaming(true);
     }
@@ -2266,10 +2298,11 @@ void Application::ApplyAmbientActions(const AmbientActions& actions) {
     }
 
     if (actions.close_channel && protocol_ && protocol_->IsAudioChannelOpened()) {
+        ESP_LOGI(TAG, "Closing idle audio channel for ambient recovery");
         protocol_->CloseAudioChannel();
     }
 
-    if (actions.update_monitoring) {
+    if (actions.update_monitoring && !monitoring_applied) {
         bool want_monitoring = false;
         {
             std::lock_guard<std::mutex> lock(ambient_mutex_);
@@ -2401,5 +2434,14 @@ void Application::HandleAmbientServerMessage(const std::string& action, const st
         return;
     }
 
-    Schedule([this, actions]() { ApplyAmbientActions(actions); });
+    Schedule([this, actions]() {
+        bool still_inactive_session = false;
+        {
+            std::lock_guard<std::mutex> lock(ambient_mutex_);
+            still_inactive_session = !ambient_policy_.IsSessionActive();
+        }
+        if (still_inactive_session) {
+            ApplyAmbientActions(actions);
+        }
+    });
 }

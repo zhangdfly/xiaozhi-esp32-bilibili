@@ -736,6 +736,208 @@ static void TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff() {
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 }
 
+static void TestIdleExternalChannelReclaimAndRecovery() {
+    // 1. Default non-PTT mode (music_interrupt_only / disabled / long_press): 3,000 ms grace.
+    AmbientListenPolicy policy;
+    auto offline_ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, offline_ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // Simulate non-ambient conversation/PTT channel left hot after tts:stop -> Idle.
+    auto hot_busy_ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    hot_busy_ctx.idle_busy = true;
+    hot_busy_ctx.idle_external_channel_grace_ms = 3000;
+    policy.OnEnvironmentChanged(2000, hot_busy_ctx);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    // While idle_busy == true (awaiting ASR/LLM/MCP), MUST NOT close even after 10 s!
+    assert(!policy.OnTick(5000, hot_busy_ctx).close_channel);
+    assert(!policy.OnTick(12000, hot_busy_ctx).close_channel);
+
+    // While playback_idle == false (TTS draining), MUST NOT close even after 10 s!
+    auto hot_draining_ctx = hot_busy_ctx;
+    hot_draining_ctx.idle_busy = false;
+    hot_draining_ctx.playback_idle = false;
+    policy.OnEnvironmentChanged(12500, hot_draining_ctx);
+    assert(!policy.OnTick(22500, hot_draining_ctx).close_channel);
+
+    // While manual_listen_hold_active == true, MUST NOT close!
+    auto hot_hold_ctx = hot_draining_ctx;
+    hot_hold_ctx.playback_idle = true;
+    hot_hold_ctx.manual_listen_hold_active = true;
+    policy.OnEnvironmentChanged(23000, hot_hold_ctx);
+    assert(!policy.OnTick(33000, hot_hold_ctx).close_channel);
+
+    // Once truly idle (not busy, playback drained, no hold), 3,000 ms grace begins.
+    auto hot_idle_ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    hot_idle_ctx.idle_busy = false;
+    hot_idle_ctx.playback_idle = true;
+    hot_idle_ctx.idle_external_channel_grace_ms = 3000;
+    policy.OnEnvironmentChanged(40000, hot_idle_ctx);
+    assert(!policy.OnTick(42999, hot_idle_ctx).close_channel);
+
+    // If MCP tool starts at 42500 ms (idle_busy=true), grace timer MUST reset!
+    hot_busy_ctx.idle_busy = true;
+    policy.OnEnvironmentChanged(42500, hot_busy_ctx);
+    assert(!policy.OnTick(44000, hot_busy_ctx).close_channel);
+    policy.OnEnvironmentChanged(45000, hot_idle_ctx);
+    assert(!policy.OnTick(47999, hot_idle_ctx).close_channel);
+
+    // At exactly 48000 ms (3,000 ms of true idle), policy actively closes the idle hot channel!
+    auto reclaim = policy.OnTick(48000, hot_idle_ctx);
+    assert(reclaim.close_channel);
+
+    // OnChannelClosed immediately recovers to kMonitoring with ZERO redundant 3 s cooldown!
+    auto recovered = policy.OnChannelClosed(48005, offline_ctx);
+    assert(recovered.update_monitoring && recovered.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.IsMonitoringDesired());
+
+    // Speech onset immediately opens a fresh ambient channel cleanly.
+    auto wake_try = ConfirmSpeechOnset(policy, 49000, offline_ctx);
+    assert(wake_try.start_audio_capture && wake_try.open_channel);
+
+    // 2. Push-to-talk mode with ambient_wake enabled: 15,000 ms grace (not 120 s lockout!).
+    AmbientListenPolicy ptt_policy;
+    ptt_policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, offline_ctx);
+    auto ptt_hot_ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    ptt_hot_ctx.idle_busy = false;
+    ptt_hot_ctx.playback_idle = true;
+    ptt_hot_ctx.idle_external_channel_grace_ms = 15000;
+    ptt_policy.OnEnvironmentChanged(10000, ptt_hot_ctx);
+    assert(!ptt_policy.OnTick(13000, ptt_hot_ctx).close_channel);
+    assert(!ptt_policy.OnTick(24999, ptt_hot_ctx).close_channel);
+    auto ptt_reclaim = ptt_policy.OnTick(25000, ptt_hot_ctx);
+    assert(ptt_reclaim.close_channel);
+    auto ptt_rec = ptt_policy.OnChannelClosed(25005, offline_ctx);
+    assert(ptt_rec.update_monitoring && ptt_rec.refresh_status_bar);
+    assert(ptt_policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 3. When ambient mode is kOff, policy MUST NEVER close an open external channel.
+    AmbientListenPolicy off_policy;
+    assert(off_policy.GetMode() == AmbientMode::kOff);
+    off_policy.OnEnvironmentChanged(1000, hot_idle_ctx);
+    assert(!off_policy.OnTick(100000, hot_idle_ctx).close_channel);
+}
+
+static void TestBilibiliNaturalFinishAndInterruptMusicRecovery() {
+    AmbientListenPolicy policy;
+    auto offline_ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, offline_ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // Scenario A: Bilibili starts after conversation tts:stop closes WS; song finishes naturally
+    // 60 s later -> immediate zero-delay recovery to ambient_wake kMonitoring!
+    auto bili_hot = MakeIdleWsCtx(/*channel_opened=*/true, /*bilibili_active=*/true);
+    auto s1 = policy.OnEnvironmentChanged(5000, bili_hot);
+    assert(s1.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    auto bili_offline = MakeIdleWsCtx(/*channel_opened=*/false, /*bilibili_active=*/true);
+    policy.OnChannelClosed(5500, bili_offline);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    auto nat_finish = policy.OnEnvironmentChanged(65500, offline_ctx);
+    assert(nat_finish.update_monitoring && nat_finish.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.IsMonitoringDesired());
+
+    // Scenario B: kInterruptMusic stops Bilibili early (only 1 s after tts:stop closed WS) ->
+    // observes remaining 2 s post-close cooldown with fast timer armed, then auto-recovers!
+    policy.OnEnvironmentChanged(70000, bili_hot);
+    policy.OnChannelClosed(70500, bili_offline);
+    auto early_stop = policy.OnEnvironmentChanged(71500, offline_ctx);
+    assert(!early_stop.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(policy.ShouldRunFastTimer());
+    assert(!policy.OnTick(73499, offline_ctx).update_monitoring);
+    auto early_rec = policy.OnTick(73500, offline_ctx);
+    assert(early_rec.update_monitoring && early_rec.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // Scenario C: kInterruptMusic stops Bilibili > 3 s after tts:stop while stray hot WS remained
+    // open -> reclaims stray WS after 3 s grace and immediately restores kMonitoring!
+    policy.OnEnvironmentChanged(80000, bili_hot);
+    auto stray_hot_idle = MakeIdleWsCtx(/*channel_opened=*/true, /*bilibili_active=*/false);
+    stray_hot_idle.idle_external_channel_grace_ms = 3000;
+    policy.OnEnvironmentChanged(90000, stray_hot_idle);
+    assert(!policy.OnTick(92999, stray_hot_idle).close_channel);
+    assert(policy.OnTick(93000, stray_hot_idle).close_channel);
+    auto stray_rec = policy.OnChannelClosed(93005, offline_ctx);
+    assert(stray_rec.update_monitoring && stray_rec.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+}
+
+static void TestOnsetEnergyGateAndZeroDurationRegression() {
+    // 1. ComputePcmFrameRms accuracy and overflow safety.
+    assert(ComputePcmFrameRms(nullptr, 0) == 0);
+    std::vector<int16_t> silence(960, 0);
+    assert(ComputePcmFrameRms(silence.data(), silence.size()) == 0);
+    std::vector<int16_t> low_hum(960, 90);
+    assert(ComputePcmFrameRms(low_hum.data(), low_hum.size()) == 90);
+    assert(ComputePcmFrameRms(low_hum.data(), low_hum.size()) < kAmbientDefaultMinOnsetRms);
+    std::vector<int16_t> soft_speech(960, 420);
+    assert(ComputePcmFrameRms(soft_speech.data(), soft_speech.size()) == 420);
+    assert(ComputePcmFrameRms(soft_speech.data(), soft_speech.size()) >= kAmbientDefaultMinOnsetRms);
+    std::vector<int16_t> extreme(960, static_cast<int16_t>(-32768));
+    assert(ComputePcmFrameRms(extreme.data(), extreme.size()) == 32768);
+
+    // 2. AmbientPreRollRing recent RMS sliding window & reset on Drain/Clear.
+    AmbientPreRollRing ring(8);
+    assert(ring.MaxRecentRms() == 0);
+    assert(!ring.HasRecentSpeechEnergy());
+    ring.Push(std::vector<int16_t>(960, 500));
+    assert(ring.HasRecentSpeechEnergy());
+    for (int i = 0; i < 4; ++i) {
+        ring.Push(std::vector<int16_t>(960, 60));
+    }
+    // Speech frame aged outside the 4-frame (240 ms) onset window.
+    assert(ring.MaxRecentRms(4) == 60);
+    assert(!ring.HasRecentSpeechEnergy());
+    ring.Push(std::vector<int16_t>(960, 300));
+    assert(ring.MaxRecentRms(4) == 300);
+    assert(ring.HasRecentSpeechEnergy());
+    auto drained = ring.Drain();
+    assert(drained.size() == 6);
+    assert(ring.MaxRecentRms() == 0);
+    assert(!ring.HasRecentSpeechEnergy());
+
+    // 3. Low-energy room hum (ambient_onset_has_energy=false) with persistent VAD_SPEECH for
+    //    2.5 s MUST NOT open channel or send listen:start(ambient) (prevents duration_s=0.00).
+    AmbientListenPolicy policy;
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
+
+    ctx.voice_detected = true;
+    ctx.ambient_onset_has_energy = false;
+    auto v0 = policy.OnVadChange(true, 2000, ctx);
+    assert(!v0.open_channel && !v0.start_audio_capture && !v0.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    for (int64_t t = 2060; t <= 4500; t += 60) {
+        auto tk = policy.OnTick(t, ctx);
+        assert(!tk.open_channel && !tk.start_audio_capture && !tk.send_start_ambient);
+        assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    }
+    // When hum stops, cleanly returns to kMonitoring with ZERO cooldown penalty!
+    ctx.voice_detected = false;
+    auto v_end = policy.OnVadChange(false, 4560, ctx);
+    assert(!v_end.send_stop_listening && !v_end.close_channel);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 4. Soft speech arriving after brief low-energy rustle immediately triggers capture on the
+    //    next tick once ambient_onset_has_energy flips true, without waiting for VAD to reset!
+    ctx.voice_detected = true;
+    ctx.ambient_onset_has_energy = false;
+    policy.OnVadChange(true, 5000, ctx);
+    assert(!policy.OnTick(5240, ctx).open_channel);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+
+    ctx.ambient_onset_has_energy = true;
+    auto speech_go = policy.OnTick(5300, ctx);
+    assert(speech_go.start_audio_capture && speech_go.open_channel);
+    assert(policy.GetPhase() == AmbientPhase::kOpeningChannel);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         std::fprintf(stderr, "Usage: %s <case>\n", argv[0]);
@@ -770,6 +972,12 @@ int main(int argc, char** argv) {
         TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff();
     } else if (std::strcmp(name, "onset_debounce") == 0) {
         TestVadOnsetDebounceFiltersShortNoiseAndPreservesSpeech();
+    } else if (std::strcmp(name, "idle_ext_reclaim") == 0) {
+        TestIdleExternalChannelReclaimAndRecovery();
+    } else if (std::strcmp(name, "bilibili_recovery") == 0) {
+        TestBilibiliNaturalFinishAndInterruptMusicRecovery();
+    } else if (std::strcmp(name, "onset_energy_gate") == 0) {
+        TestOnsetEnergyGateAndZeroDurationRegression();
     } else {
         std::fprintf(stderr, "Unknown case: %s\n", name);
         return 2;
@@ -878,6 +1086,15 @@ class AmbientListenPolicyHostTests(unittest.TestCase):
     def test_vad_onset_debounce_filters_short_noise_and_preserves_preroll(self):
         self._run_case("onset_debounce")
 
+    def test_idle_external_channel_reclaim_3s_default_and_15s_ptt(self):
+        self._run_case("idle_ext_reclaim")
+
+    def test_bilibili_natural_finish_and_touch_interrupt_recover_ambient(self):
+        self._run_case("bilibili_recovery")
+
+    def test_onset_energy_gate_prevents_zero_duration_ambient_uploads(self):
+        self._run_case("onset_energy_gate")
+
 
 class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
     def test_protocol_supports_ambient_mode_and_downlink_dispatch(self):
@@ -913,9 +1130,20 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         self.assertIn('"audio_output", 2048 * 2, this, 6, &audio_output_task_handle_', as_cc)
         self.assertIn('"opus_codec", 2048 * 12, this, 5, &opus_codec_task_handle_', as_cc)
 
-        # Silent ambient standby stores PCM pre-roll without touching encode/send queues.
+        # Silent ambient standby stores PCM pre-roll without touching encode/send queues,
+        # tracks recent onset RMS energy, resets Opus encoder on fresh streaming, and drops 0-byte frames.
         self.assertIn("ambient_preroll_ring_.Push(std::move(data));", as_cc)
         self.assertIn("ambient_preroll_flush_queue_", as_cc)
+        self.assertIn("ambient_recent_max_rms_", as_cc)
+        self.assertIn("HasAmbientOnsetEnergy", as_h)
+        self.assertIn("esp_opus_enc_reset(opus_encoder_);", as_cc)
+        self.assertIn("if (out.encoded_bytes > 0)", as_cc)
+        self.assertIn("audio_send_queue_.clear();", as_cc)
+
+        afe_cc = (AUDIO_DIR / "engines" / "afe_audio_engine.cc").read_text(encoding="utf-8")
+        self.assertIn("CONFIG_CORES3_DEFAULT_AMBIENT_WAKE", afe_cc)
+        self.assertIn("afe_config->vad_mode = VAD_MODE_2;", afe_cc)
+        self.assertIn("afe_config->vad_min_speech_ms = 160;", afe_cc)
 
     def test_application_wires_sync_ambient_wake_preemption_and_capturing_hint(self):
         app_cc = (MAIN_DIR / "application.cc").read_text(encoding="utf-8")
@@ -988,7 +1216,8 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         self.assertIn("protocol_->IsAudioChannelOpened()", cont_body)
         self.assertIn("has_pending_preemption()", cont_body)
 
-        # HandleStopListeningEvent must keep the open WebSocket hot (never close it).
+        # HandleStopListeningEvent must keep the open WebSocket hot (never close it);
+        # idle non-ambient channel reclaim runs via AmbientListenPolicy once idle & not busy.
         stop_match = re.search(
             r"void Application::HandleStopListeningEvent\(\)\s*\{.*?\n\}",
             app_cc,
@@ -996,6 +1225,11 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         )
         self.assertIsNotNone(stop_match)
         self.assertNotIn("CloseAudioChannel(", stop_match.group(0))
+        self.assertIn("ctx.idle_busy = IsIdleBusy();", app_cc)
+        self.assertIn("ctx.idle_external_channel_grace_ms =", app_cc)
+        self.assertIn("ctx.ambient_onset_has_energy = audio_service_.HasAmbientOnsetEnergy();", app_cc)
+        self.assertIn("SetIdleExternalChannelGraceMs(", app_cc)
+        self.assertIn("still_inactive_session = !ambient_policy_.IsSessionActive();", app_cc)
 
     def test_cores3_registers_ambient_mcp_tools_with_nvs_privacy_guard(self):
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")

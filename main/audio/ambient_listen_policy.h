@@ -2,6 +2,7 @@
 #define AMBIENT_LISTEN_POLICY_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -43,6 +44,28 @@ inline constexpr int64_t kAmbientDefaultVadOnsetDebounceMs = 180;
 // so draining the ring once 180 ms onset debounce confirms speech preserves the full
 // 300 ms pre-roll before speech onset without clipping the first syllable.
 inline constexpr size_t kAmbientDefaultPreRollFrames = 8;
+// Idle non-ambient hot WebSocket grace timeouts before closing and handing
+// control back to ambient_wake (prevents 120 s server keepalive lockout).
+inline constexpr int64_t kAmbientDefaultIdleExternalChannelGraceMs = 3000;
+inline constexpr int64_t kAmbientPttIdleExternalChannelGraceMs = 15000;
+// Local PCM RMS onset energy gate (~-46.2 dBFS) over the recent 4-frame (240 ms)
+// pre-roll window so silent/low-hum WebRTC VAD false positives never upload
+// unvoiced duration_s=0.00 ambient turns, while soft child speech passes cleanly.
+inline constexpr int32_t kAmbientDefaultMinOnsetRms = 160;
+inline constexpr size_t kAmbientOnsetEnergyWindowFrames = 4;
+
+inline int32_t ComputePcmFrameRms(const int16_t* samples, size_t count) {
+    if (samples == nullptr || count == 0) {
+        return 0;
+    }
+    uint64_t sum_sq = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t s = static_cast<int64_t>(samples[i]);
+        sum_sq += static_cast<uint64_t>(s * s);
+    }
+    const double mean_sq = static_cast<double>(sum_sq) / static_cast<double>(count);
+    return static_cast<int32_t>(std::sqrt(mean_sq) + 0.5);
+}
 
 inline const char* AmbientModeToString(AmbientMode mode) {
     switch (mode) {
@@ -117,6 +140,9 @@ struct AmbientConfig {
     int64_t post_channel_close_cooldown_ms = 3000;  // Silent cooldown after hot chat channel closes
     int64_t server_response_timeout_ms = 8000;      // Safety recovery if server drops ambient reply
     int64_t idle_channel_keepalive_ms = 45000;      // Release idle ambient WSS during quiet periods
+    int64_t idle_external_channel_grace_ms =
+        kAmbientDefaultIdleExternalChannelGraceMs;  // Reclaim idle non-ambient hot WSS for ambient
+    int32_t min_onset_rms = kAmbientDefaultMinOnsetRms;
     size_t pre_roll_frames = kAmbientDefaultPreRollFrames;
 };
 
@@ -128,6 +154,11 @@ struct AmbientContext {
     bool playback_idle = true;
     bool voice_detected = false;
     bool manual_listen_hold_active = false;
+    bool idle_busy = false;
+    // Optional per-context grace override (ms): 0 = config default, >0 = explicit, <0 = disabled.
+    int64_t idle_external_channel_grace_ms = 0;
+    // True when recent local PCM frames in the onset window meet minimum speech RMS energy.
+    bool ambient_onset_has_energy = true;
 };
 
 struct AmbientActions {
@@ -160,19 +191,44 @@ public:
         : max_frames_(max_frames == 0 ? 1 : max_frames) {}
 
     void Push(std::vector<int16_t>&& frame) {
+        const int32_t rms = ComputePcmFrameRms(frame.data(), frame.size());
         if (frames_.size() >= max_frames_) {
             frames_.pop_front();
+            frame_rms_.pop_front();
         }
         frames_.push_back(std::move(frame));
+        frame_rms_.push_back(rms);
     }
 
     std::deque<std::vector<int16_t>> Drain() {
         std::deque<std::vector<int16_t>> out;
         out.swap(frames_);
+        frame_rms_.clear();
         return out;
     }
 
-    void Clear() { frames_.clear(); }
+    void Clear() {
+        frames_.clear();
+        frame_rms_.clear();
+    }
+
+    int32_t MaxRecentRms(size_t recent_frames = kAmbientOnsetEnergyWindowFrames) const {
+        if (frame_rms_.empty() || recent_frames == 0) {
+            return 0;
+        }
+        const size_t n = std::min(recent_frames, frame_rms_.size());
+        int32_t peak = 0;
+        for (size_t i = frame_rms_.size() - n; i < frame_rms_.size(); ++i) {
+            peak = std::max(peak, frame_rms_[i]);
+        }
+        return peak;
+    }
+
+    bool HasRecentSpeechEnergy(int32_t min_rms = kAmbientDefaultMinOnsetRms,
+                               size_t recent_frames = kAmbientOnsetEnergyWindowFrames) const {
+        return MaxRecentRms(recent_frames) >= min_rms;
+    }
+
     size_t Size() const { return frames_.size(); }
     size_t Capacity() const { return max_frames_; }
     bool Empty() const { return frames_.empty(); }
@@ -180,6 +236,7 @@ public:
 private:
     size_t max_frames_;
     std::deque<std::vector<int16_t>> frames_;
+    std::deque<int32_t> frame_rms_;
 };
 
 class AmbientListenPolicy {
@@ -263,6 +320,7 @@ public:
             }
             channel_opened_by_ambient_ = false;
             last_activity_ms_ = -1;
+            idle_external_channel_since_ms_ = -1;
             post_close_cooldown_until_ms_ = -1;
             mode_ = AmbientMode::kOff;
             expires_at_ms_ = 0;
@@ -302,6 +360,7 @@ public:
             actions.update_monitoring = was_monitoring;
         }
 
+        TrackIdleExternalChannel(now_ms, ctx);
         actions.refresh_status_bar = (old_mode != mode_) || actions.update_monitoring;
         return actions;
     }
@@ -336,9 +395,11 @@ public:
                 actions.update_monitoring = was_monitoring;
                 actions.refresh_status_bar = was_monitoring;
             }
+            TrackIdleExternalChannel(now_ms, ctx);
             return actions;
         }
 
+        idle_external_channel_since_ms_ = -1;
         if (phase_ == AmbientPhase::kInactive || phase_ == AmbientPhase::kWakingUp) {
             EnterMonitoringOrPostCloseCooldown(now_ms);
             const bool now_monitoring = IsMonitoringDesired();
@@ -355,6 +416,7 @@ public:
             return *expired;
         }
 
+        idle_external_channel_since_ms_ = -1;
         const bool was_ambient_channel = channel_opened_by_ambient_;
         if (ctx.channel_opened && !was_ambient_channel) {
             last_seen_external_channel_opened_ = true;
@@ -403,7 +465,7 @@ public:
 
         if (phase_ == AmbientPhase::kMonitoring) {
             if (speaking && ctx.playback_idle) {
-                if (config_.vad_onset_debounce_ms > 0) {
+                if (config_.vad_onset_debounce_ms > 0 || !ctx.ambient_onset_has_energy) {
                     phase_ = AmbientPhase::kOnsetDebouncing;
                     onset_start_ms_ = now_ms;
                 } else {
@@ -419,7 +481,8 @@ public:
                 return actions;
             }
             if (onset_start_ms_ >= 0 &&
-                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms) {
+                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms &&
+                ctx.ambient_onset_has_energy) {
                 BeginAmbientCapture(now_ms, ctx, actions);
             }
             return actions;
@@ -479,6 +542,7 @@ public:
                 last_seen_external_channel_opened_ = true;
             }
             ResetSessionState(AmbientPhase::kInactive);
+            TrackIdleExternalChannel(now_ms, ctx);
             actions.update_monitoring = was_monitoring;
             actions.refresh_status_bar = was_monitoring;
         }
@@ -490,6 +554,7 @@ public:
         channel_opened_by_ambient_ = false;
         pending_ambient_self_close_ = false;
         last_activity_ms_ = -1;
+        idle_external_channel_since_ms_ = -1;
         last_seen_external_channel_opened_ = false;
         if (!was_ambient_channel) {
             ArmPostCloseCooldown(now_ms);
@@ -579,6 +644,7 @@ public:
             actions.refresh_status_bar = true;
             channel_opened_by_ambient_ = false;
             last_activity_ms_ = -1;
+            idle_external_channel_since_ms_ = -1;
             last_seen_external_channel_opened_ = ctx.channel_opened;
             ResetSessionState(AmbientPhase::kWakingUp);
             return actions;
@@ -608,9 +674,20 @@ public:
             if (phase_ != AmbientPhase::kInactive) {
                 return OnEnvironmentChanged(now_ms, ctx);
             }
-            return AmbientActions{};
+            TrackIdleExternalChannel(now_ms, ctx);
+            AmbientActions actions;
+            const int64_t grace_ms = ResolveIdleExternalChannelGraceMs(ctx);
+            if (grace_ms > 0 && idle_external_channel_since_ms_ >= 0 &&
+                (now_ms - idle_external_channel_since_ms_) >= grace_ms) {
+                actions.close_channel = true;
+                pending_ambient_self_close_ = true;
+                last_seen_external_channel_opened_ = false;
+                idle_external_channel_since_ms_ = -1;
+            }
+            return actions;
         }
 
+        idle_external_channel_since_ms_ = -1;
         AmbientActions actions;
         if (phase_ == AmbientPhase::kOnsetDebouncing) {
             if (!ctx.playback_idle || !vad_speaking_ || !ctx.voice_detected) {
@@ -618,7 +695,8 @@ public:
                 return actions;
             }
             if (onset_start_ms_ >= 0 &&
-                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms) {
+                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms &&
+                ctx.ambient_onset_has_energy) {
                 BeginAmbientCapture(now_ms, ctx, actions);
             }
             return actions;
@@ -696,6 +774,31 @@ private:
             return false;
         }
         return true;
+    }
+
+    int64_t ResolveIdleExternalChannelGraceMs(const AmbientContext& ctx) const {
+        if (ctx.idle_external_channel_grace_ms < 0) {
+            return -1;
+        }
+        if (ctx.idle_external_channel_grace_ms > 0) {
+            return ctx.idle_external_channel_grace_ms;
+        }
+        return config_.idle_external_channel_grace_ms;
+    }
+
+    bool IsIdleExternalChannelEligible(const AmbientContext& ctx) const {
+        return CanAmbientRunInEnvironment(ctx) && ctx.channel_opened &&
+               !channel_opened_by_ambient_ && !ctx.idle_busy && ctx.playback_idle;
+    }
+
+    void TrackIdleExternalChannel(int64_t now_ms, const AmbientContext& ctx) {
+        if (IsIdleExternalChannelEligible(ctx)) {
+            if (idle_external_channel_since_ms_ < 0) {
+                idle_external_channel_since_ms_ = now_ms;
+            }
+        } else {
+            idle_external_channel_since_ms_ = -1;
+        }
     }
 
     void ObserveExternalChannel(int64_t now_ms, const AmbientContext& ctx) {
@@ -784,6 +887,7 @@ private:
         }
         channel_opened_by_ambient_ = false;
         last_activity_ms_ = -1;
+        idle_external_channel_since_ms_ = -1;
         last_seen_external_channel_opened_ = false;
         post_close_cooldown_until_ms_ = -1;
         mode_ = AmbientMode::kOff;
@@ -811,6 +915,7 @@ private:
     int64_t awaiting_since_ms_ = -1;
     int64_t cooldown_until_ms_ = -1;
     int64_t last_activity_ms_ = -1;
+    int64_t idle_external_channel_since_ms_ = -1;
 };
 
 #endif  // AMBIENT_LISTEN_POLICY_H_

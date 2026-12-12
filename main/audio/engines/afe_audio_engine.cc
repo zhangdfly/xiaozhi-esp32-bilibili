@@ -196,7 +196,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->ns_init = false;
 #endif
     afe_config->vad_init = kUseAfeForVoiceProcessing;
+#if CONFIG_CORES3_DEFAULT_AMBIENT_WAKE
+    // WebRTC VAD_MODE_0 triggers continuously on room noise/hum at 30 dB mic gain,
+    // causing repeated unvoiced ambient uploads (server Silero VAD duration_s=0.00).
+    // VAD_MODE_2 rejects stationary background noise while staying sensitive to child speech.
+    afe_config->vad_mode = VAD_MODE_2;
+    afe_config->vad_min_speech_ms = 160;
+#else
     afe_config->vad_mode = VAD_MODE_0;
+#endif
     afe_config->vad_min_noise_ms = 100;
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
