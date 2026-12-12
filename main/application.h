@@ -42,6 +42,7 @@
 #define MAIN_EVENT_STATE_CHANGED (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED (1 << 13)
 #define MAIN_EVENT_AMBIENT_TICK (1 << 14)
+#define MAIN_EVENT_CANCEL_LISTENING (1 << 15)
 
 enum AecMode {
     kAecOff,
@@ -114,6 +115,13 @@ public:
      */
     void StopListening();
 
+    /**
+     * Cancel an active or pending manual listening session without triggering
+     * server ASR/LLM processing (event-based, thread-safe)
+     * Sends MAIN_EVENT_CANCEL_LISTENING to be handled in Run()
+     */
+    void CancelListening();
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -173,6 +181,8 @@ private:
         false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ =
         false;  // Waiting for playback to drain before starting listening (auto mode)
+    std::atomic<bool> manual_listen_hold_active_{false};
+    bool pending_manual_listening_ = false;
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
@@ -181,6 +191,7 @@ private:
     void HandleToggleChatEvent();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
+    void HandleCancelListeningEvent();
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();

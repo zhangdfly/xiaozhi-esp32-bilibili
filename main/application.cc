@@ -257,8 +257,9 @@ void Application::Run() {
         MAIN_EVENT_SCHEDULE | MAIN_EVENT_SEND_AUDIO | MAIN_EVENT_WAKE_WORD_DETECTED |
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
-        MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_AMBIENT_TICK;
+        MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_CANCEL_LISTENING |
+        MAIN_EVENT_ACTIVATION_DONE | MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED |
+        MAIN_EVENT_AMBIENT_TICK;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -318,6 +319,10 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_STOP_LISTENING) {
             HandleStopListeningEvent();
+        }
+
+        if (bits & MAIN_EVENT_CANCEL_LISTENING) {
+            HandleCancelListeningEvent();
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
@@ -1014,9 +1019,23 @@ void Application::DismissAlert() {
 
 void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
 
-void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
+void Application::StartListening() {
+    manual_listen_hold_active_.store(true, std::memory_order_release);
+    xEventGroupClearBits(event_group_, MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_CANCEL_LISTENING);
+    xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING);
+}
 
-void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+void Application::StopListening() {
+    manual_listen_hold_active_.store(false, std::memory_order_release);
+    xEventGroupClearBits(event_group_, MAIN_EVENT_START_LISTENING | MAIN_EVENT_CANCEL_LISTENING);
+    xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING);
+}
+
+void Application::CancelListening() {
+    manual_listen_hold_active_.store(false, std::memory_order_release);
+    xEventGroupClearBits(event_group_, MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING);
+    xEventGroupSetBits(event_group_, MAIN_EVENT_CANCEL_LISTENING);
+}
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
@@ -1071,6 +1090,18 @@ void Application::HandleToggleChatEvent() {
 void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
+        pending_manual_listening_ = false;
+        return;
+    }
+
+    if (pending_manual_listening_) {
+        mode = kListeningModeManualStop;
+        pending_manual_listening_ = false;
+    }
+
+    if (mode == kListeningModeManualStop &&
+        !manual_listen_hold_active_.load(std::memory_order_acquire)) {
+        SetDeviceState(kDeviceStateIdle);
         return;
     }
 
@@ -1085,6 +1116,15 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
             SetDeviceState(kDeviceStateIdle);
             return;
         }
+    }
+
+    // If push-to-talk was released or cancelled while OpenAudioChannel() was
+    // blocking on network I/O, return to idle instead of latching into manual
+    // listening with nobody holding the trigger.
+    if (mode == kListeningModeManualStop &&
+        !manual_listen_hold_active_.load(std::memory_order_acquire)) {
+        SetDeviceState(kDeviceStateIdle);
+        return;
     }
 
     SetListeningMode(mode);
@@ -1121,21 +1161,65 @@ void Application::HandleStartListeningEvent() {
 
     if (state == kDeviceStateIdle) {
         AbortAmbientForPreemption();
+        audio_service_.ClearSendQueue();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
+            pending_manual_listening_ = true;
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
             return;
         }
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         SetListeningMode(kListeningModeManualStop);
+    } else if (state == kDeviceStateConnecting) {
+        pending_manual_listening_ = true;
     } else if (state == kDeviceStateSpeaking) {
-        AbortSpeaking(kAbortReasonNone);
+        AbortSpeaking(kAbortReasonWakeWordDetected);
+        audio_service_.ClearSendQueue();
+        if (!protocol_->IsAudioChannelOpened()) {
+            audio_service_.ResetDecoder();
+            SetDeviceState(kDeviceStateIdle);
+            SetDeviceState(kDeviceStateConnecting);
+            pending_manual_listening_ = true;
+            Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
+            return;
+        }
+        // Transition to listening first so OnIncomingAudio rejects trailing
+        // TTS packets, then flush queued TTS audio immediately so PTT barge-in
+        // silences playback right away and enters manual listening cleanly.
+        const bool was_processor_running = audio_service_.IsAudioProcessorRunning();
         SetListeningMode(kListeningModeManualStop);
+        audio_service_.ResetDecoder();
+        if (was_processor_running) {
+            // HandleStateChangedEvent skips StartListeningAudio() when the audio
+            // processor is already running (e.g. realtime AEC mode), so ensure
+            // the server explicitly switches into manual listening mode here.
+            protocol_->SendStartListening(kListeningModeManualStop);
+            ConfigureWakeWordForListening();
+        }
+    } else if (state == kDeviceStateListening) {
+        pending_listening_start_ = false;
+        listening_mode_.store(kListeningModeManualStop);
+        audio_service_.ClearSendQueue();
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateIdle);
+            SetDeviceState(kDeviceStateConnecting);
+            pending_manual_listening_ = true;
+            Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
+            return;
+        }
+        protocol_->SendStartListening(kListeningModeManualStop);
+        if (!audio_service_.IsAudioProcessorRunning()) {
+            audio_service_.EnableVoiceProcessing(true);
+        }
+        ConfigureWakeWordForListening();
+        Board::GetInstance().GetDisplay()->SetStatus(Lang::Strings::PTT_LISTENING);
     }
 }
 
 void Application::HandleStopListeningEvent() {
     auto state = GetDeviceState();
+    pending_manual_listening_ = false;
 
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     if (bilibili_playback_.IsActive()) {
@@ -1150,9 +1234,50 @@ void Application::HandleStopListeningEvent() {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
+    } else if (state == kDeviceStateConnecting) {
+        SetDeviceState(kDeviceStateIdle);
     } else if (state == kDeviceStateListening) {
+        audio_service_.EnableVoiceProcessing(false);
         if (protocol_) {
+            if (protocol_->IsAudioChannelOpened()) {
+                // Flush any Opus packets already captured before finger release
+                // so the final syllable is delivered prior to listen:stop.
+                while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                    if (!protocol_->SendAudio(std::move(packet))) {
+                        audio_service_.ClearSendQueue();
+                        break;
+                    }
+                }
+            }
             protocol_->SendStopListening();
+        }
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::HandleCancelListeningEvent() {
+    auto state = GetDeviceState();
+    pending_manual_listening_ = false;
+
+    if (state == kDeviceStateAudioTesting) {
+        audio_service_.EnableAudioTesting(false);
+        SetDeviceState(kDeviceStateWifiConfiguring);
+        return;
+    }
+
+    if (state == kDeviceStateConnecting) {
+        audio_service_.ClearSendQueue();
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
+
+    if (state == kDeviceStateListening) {
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.ClearSendQueue();
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            // Abort without listen:stop so accidental short taps never trigger
+            // server ASR/LLM processing.
+            protocol_->SendAbortSpeaking(kAbortReasonNone);
         }
         SetDeviceState(kDeviceStateIdle);
     }
@@ -1251,6 +1376,16 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
         }
     }
 
+    if (pending_manual_listening_) {
+        pending_manual_listening_ = false;
+        if (!manual_listen_hold_active_.load(std::memory_order_acquire)) {
+            SetDeviceState(kDeviceStateIdle);
+            return;
+        }
+        SetListeningMode(kListeningModeManualStop);
+        return;
+    }
+
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
@@ -1274,6 +1409,9 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    if (new_state != kDeviceStateConnecting) {
+        pending_manual_listening_ = false;
+    }
     if (new_state != kDeviceStateSpeaking) {
         ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
     }
@@ -1317,7 +1455,9 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateListening:
             SyncAmbientEnvironment();
-            display->SetStatus(Lang::Strings::LISTENING);
+            display->SetStatus(listening_mode_.load() == kListeningModeManualStop
+                                   ? Lang::Strings::PTT_LISTENING
+                                   : Lang::Strings::LISTENING);
             display->SetEmotion("listening");
 
             // Make sure the audio processor is running
