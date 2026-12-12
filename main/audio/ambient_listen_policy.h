@@ -103,12 +103,13 @@ inline std::string FormatStartListeningPayload(std::string_view session_id,
 }
 
 struct AmbientConfig {
-    int64_t silence_timeout_ms = 1100;          // 1000-1200 ms local VAD silence -> listen:stop
-    int64_t max_segment_ms = 11000;             // 10-12 s max single segment -> listen:stop
-    int64_t ignore_cooldown_ms = 1000;          // ~1000 ms cooldown after server ignore
-    int64_t error_cooldown_ms = 3000;           // Backoff when silent WSS connect fails
-    int64_t server_response_timeout_ms = 8000;  // Safety recovery if server drops ambient reply
-    int64_t idle_channel_keepalive_ms = 45000;  // Release idle ambient WSS during quiet periods
+    int64_t silence_timeout_ms = 1100;              // 1000-1200 ms local VAD silence -> listen:stop
+    int64_t max_segment_ms = 11000;                 // 10-12 s max single segment -> listen:stop
+    int64_t ignore_cooldown_ms = 1000;              // ~1000 ms cooldown after server ignore
+    int64_t error_cooldown_ms = 3000;               // Backoff when silent WSS connect fails
+    int64_t post_channel_close_cooldown_ms = 3000;  // Silent cooldown after hot chat channel closes
+    int64_t server_response_timeout_ms = 8000;      // Safety recovery if server drops ambient reply
+    int64_t idle_channel_keepalive_ms = 45000;      // Release idle ambient WSS during quiet periods
     size_t pre_roll_frames = kAmbientDefaultPreRollFrames;
 };
 
@@ -119,6 +120,7 @@ struct AmbientContext {
     bool channel_opened = false;
     bool playback_idle = true;
     bool voice_detected = false;
+    bool manual_listen_hold_active = false;
 };
 
 struct AmbientActions {
@@ -180,7 +182,10 @@ public:
     AmbientMode GetMode() const { return mode_; }
     AmbientPhase GetPhase() const { return phase_; }
     bool IsEnabled() const { return mode_ != AmbientMode::kOff; }
-    bool IsMonitoringDesired() const { return phase_ != AmbientPhase::kInactive; }
+    bool IsMonitoringDesired() const {
+        return phase_ != AmbientPhase::kInactive && phase_ != AmbientPhase::kWakingUp &&
+               !(phase_ == AmbientPhase::kCooldown && monitoring_suspended_during_cooldown_);
+    }
     bool IsSessionActive() const {
         return phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming ||
                phase_ == AmbientPhase::kAwaitingServer;
@@ -193,7 +198,7 @@ public:
     }
     bool IsChannelOpenedByAmbient() const { return channel_opened_by_ambient_; }
     bool ShouldShowCapturingStatus() const {
-        return mode_ == AmbientMode::kCaptureOnly && phase_ != AmbientPhase::kInactive;
+        return mode_ == AmbientMode::kCaptureOnly && IsMonitoringDesired();
     }
 
     int GetRemainingMinutes(int64_t now_ms) const {
@@ -220,7 +225,7 @@ public:
         status.mode = mode_;
         status.phase = phase_;
         status.active = (mode_ != AmbientMode::kOff);
-        status.monitoring_now = (phase_ != AmbientPhase::kInactive);
+        status.monitoring_now = IsMonitoringDesired();
         status.remaining_minutes = GetRemainingMinutes(now_ms);
         return status;
     }
@@ -229,20 +234,25 @@ public:
                            const AmbientContext& ctx) {
         AmbientActions actions;
         const AmbientMode old_mode = mode_;
-        const bool was_monitoring = (phase_ != AmbientPhase::kInactive);
+        const bool was_monitoring = IsMonitoringDesired();
+        ObserveExternalChannel(now_ms, ctx);
 
         if (mode == AmbientMode::kOff) {
             if (phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming) {
                 actions.stop_audio_capture = true;
                 actions.discard_send_queue = true;
             }
-            if (phase_ == AmbientPhase::kStreaming && ctx.channel_opened) {
+            if (phase_ == AmbientPhase::kStreaming && ctx.channel_opened &&
+                channel_opened_by_ambient_) {
                 actions.send_stop_listening = true;
             }
             if (channel_opened_by_ambient_ && ctx.channel_opened && ctx.is_idle) {
                 actions.close_channel = true;
-                channel_opened_by_ambient_ = false;
+                pending_ambient_self_close_ = true;
             }
+            channel_opened_by_ambient_ = false;
+            last_activity_ms_ = -1;
+            post_close_cooldown_until_ms_ = -1;
             mode_ = AmbientMode::kOff;
             expires_at_ms_ = 0;
             ResetSessionState(AmbientPhase::kInactive);
@@ -258,9 +268,9 @@ public:
 
         if (CanMonitor(ctx)) {
             if (phase_ == AmbientPhase::kInactive || phase_ == AmbientPhase::kWakingUp) {
-                ResetSessionState(AmbientPhase::kMonitoring);
-                actions.update_monitoring = true;
+                EnterMonitoringOrPostCloseCooldown(now_ms);
             }
+            actions.update_monitoring = (IsMonitoringDesired() != was_monitoring);
         } else if (phase_ != AmbientPhase::kInactive) {
             if (phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming) {
                 actions.stop_audio_capture = true;
@@ -269,10 +279,16 @@ public:
             if (ctx.bilibili_active && ctx.is_idle && channel_opened_by_ambient_ &&
                 ctx.channel_opened) {
                 actions.close_channel = true;
+                pending_ambient_self_close_ = true;
                 channel_opened_by_ambient_ = false;
+                last_activity_ms_ = -1;
+            }
+            if (!ctx.is_idle) {
+                channel_opened_by_ambient_ = false;
+                last_activity_ms_ = -1;
             }
             ResetSessionState(AmbientPhase::kInactive);
-            actions.update_monitoring = true;
+            actions.update_monitoring = was_monitoring;
         }
 
         actions.refresh_status_bar = (old_mode != mode_) || actions.update_monitoring;
@@ -284,7 +300,10 @@ public:
             return *expired;
         }
 
+        ObserveExternalChannel(now_ms, ctx);
         AmbientActions actions;
+        const bool was_monitoring = IsMonitoringDesired();
+
         if (!CanMonitor(ctx)) {
             if (phase_ != AmbientPhase::kInactive) {
                 if (phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming) {
@@ -294,34 +313,44 @@ public:
                 if (ctx.bilibili_active && ctx.is_idle && channel_opened_by_ambient_ &&
                     ctx.channel_opened) {
                     actions.close_channel = true;
+                    pending_ambient_self_close_ = true;
                     channel_opened_by_ambient_ = false;
+                    last_activity_ms_ = -1;
                 }
                 if (!ctx.is_idle) {
                     channel_opened_by_ambient_ = false;
+                    last_activity_ms_ = -1;
                 }
                 ResetSessionState(AmbientPhase::kInactive);
-                actions.update_monitoring = true;
-                actions.refresh_status_bar = true;
+                actions.update_monitoring = was_monitoring;
+                actions.refresh_status_bar = was_monitoring;
             }
             return actions;
         }
 
         if (phase_ == AmbientPhase::kInactive || phase_ == AmbientPhase::kWakingUp) {
-            ResetSessionState(AmbientPhase::kMonitoring);
-            actions.update_monitoring = true;
-            actions.refresh_status_bar = true;
+            EnterMonitoringOrPostCloseCooldown(now_ms);
+            const bool now_monitoring = IsMonitoringDesired();
+            actions.update_monitoring = (now_monitoring != was_monitoring);
+            actions.refresh_status_bar = actions.update_monitoring;
         }
         return actions;
     }
 
     // Immediate preemption by higher-priority triggers (WakeNet9 "Hi 喵喵",
-    // 1.5s long-press touch, notification playback, or disconnect).
+    // center push-to-talk, 1.5s long-press touch, notification playback, or disconnect).
     AmbientActions OnPreempted(int64_t now_ms, const AmbientContext& ctx) {
         if (auto expired = CheckExpiration(now_ms, ctx); expired.has_value()) {
             return *expired;
         }
 
+        const bool was_ambient_channel = channel_opened_by_ambient_;
+        if (ctx.channel_opened && !was_ambient_channel) {
+            last_seen_external_channel_opened_ = true;
+        }
+
         AmbientActions actions;
+        const bool was_monitoring = IsMonitoringDesired();
         if (phase_ == AmbientPhase::kInactive) {
             return actions;
         }
@@ -332,13 +361,20 @@ public:
             actions.stop_audio_capture = true;
             actions.discard_send_queue = true;
         }
-        if (had_server_ambient_turn && ctx.channel_opened && channel_opened_by_ambient_) {
+        if (had_server_ambient_turn && ctx.channel_opened && was_ambient_channel) {
             actions.close_channel = true;
+            pending_ambient_self_close_ = true;
         }
         channel_opened_by_ambient_ = false;
+        last_activity_ms_ = -1;
+        if (ctx.channel_opened && !actions.close_channel) {
+            // An idle ambient keepalive channel (or just-opened socket) is being
+            // handed over to a user conversation; treat it as external from now on.
+            last_seen_external_channel_opened_ = true;
+        }
         ResetSessionState(AmbientPhase::kInactive);
-        actions.update_monitoring = true;
-        actions.refresh_status_bar = true;
+        actions.update_monitoring = was_monitoring;
+        actions.refresh_status_bar = was_monitoring;
         return actions;
     }
 
@@ -346,6 +382,7 @@ public:
         if (auto expired = CheckExpiration(now_ms, ctx); expired.has_value()) {
             return *expired;
         }
+        ObserveExternalChannel(now_ms, ctx);
         if (!CanMonitor(ctx)) {
             return OnEnvironmentChanged(now_ms, ctx);
         }
@@ -358,7 +395,7 @@ public:
                 segment_start_ms_ = now_ms;
                 silence_start_ms_ = -1;
                 actions.start_audio_capture = true;
-                if (ctx.channel_opened) {
+                if (ctx.channel_opened && channel_opened_by_ambient_) {
                     phase_ = AmbientPhase::kStreaming;
                     actions.send_start_ambient = true;
                 } else {
@@ -389,8 +426,10 @@ public:
             return actions;
         }
 
-        if (success && CanMonitor(ctx)) {
+        if (success && CanAmbientRunInEnvironment(ctx) && ctx.channel_opened) {
             channel_opened_by_ambient_ = true;
+            pending_ambient_self_close_ = false;
+            last_activity_ms_ = now_ms;
             phase_ = AmbientPhase::kStreaming;
             actions.send_start_ambient = true;
             if (!ctx.voice_detected) {
@@ -405,36 +444,79 @@ public:
             return actions;
         }
 
+        const bool was_monitoring = IsMonitoringDesired();
+        channel_opened_by_ambient_ = false;
+        last_activity_ms_ = -1;
         actions.stop_audio_capture = true;
         actions.discard_send_queue = true;
+        if (success && ctx.channel_opened && ctx.is_idle && ctx.bilibili_active) {
+            actions.close_channel = true;
+            pending_ambient_self_close_ = true;
+        }
         if (CanMonitor(ctx)) {
-            EnterCooldown(now_ms, config_.error_cooldown_ms);
+            EnterCooldown(now_ms, config_.error_cooldown_ms, /*suspend_monitoring=*/false);
         } else {
+            if (ctx.channel_opened && !actions.close_channel) {
+                last_seen_external_channel_opened_ = true;
+            }
             ResetSessionState(AmbientPhase::kInactive);
-            actions.update_monitoring = true;
-            actions.refresh_status_bar = true;
+            actions.update_monitoring = was_monitoring;
+            actions.refresh_status_bar = was_monitoring;
         }
         return actions;
     }
 
     AmbientActions OnChannelClosed(int64_t now_ms, const AmbientContext& ctx) {
+        const bool was_ambient_channel = channel_opened_by_ambient_ || pending_ambient_self_close_;
         channel_opened_by_ambient_ = false;
+        pending_ambient_self_close_ = false;
+        last_activity_ms_ = -1;
+        last_seen_external_channel_opened_ = false;
+        if (!was_ambient_channel) {
+            ArmPostCloseCooldown(now_ms);
+        }
+
         if (auto expired = CheckExpiration(now_ms, ctx); expired.has_value()) {
             return *expired;
         }
 
         AmbientActions actions;
+        const bool was_monitoring = IsMonitoringDesired();
         if (phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming ||
             phase_ == AmbientPhase::kAwaitingServer) {
             actions.stop_audio_capture = true;
             actions.discard_send_queue = true;
             if (CanMonitor(ctx)) {
-                EnterCooldown(now_ms, config_.ignore_cooldown_ms);
+                if (!was_ambient_channel && post_close_cooldown_until_ms_ > now_ms) {
+                    EnterCooldown(now_ms, post_close_cooldown_until_ms_ - now_ms,
+                                  /*suspend_monitoring=*/true);
+                    actions.update_monitoring = was_monitoring;
+                    actions.refresh_status_bar = was_monitoring;
+                } else {
+                    EnterCooldown(now_ms, config_.ignore_cooldown_ms,
+                                  /*suspend_monitoring=*/false);
+                }
             } else {
                 ResetSessionState(AmbientPhase::kInactive);
-                actions.update_monitoring = true;
-                actions.refresh_status_bar = true;
+                actions.update_monitoring = was_monitoring;
+                actions.refresh_status_bar = was_monitoring;
             }
+            return actions;
+        }
+
+        if (phase_ == AmbientPhase::kInactive || phase_ == AmbientPhase::kWakingUp) {
+            if (CanMonitor(ctx)) {
+                EnterMonitoringOrPostCloseCooldown(now_ms);
+                const bool now_monitoring = IsMonitoringDesired();
+                actions.update_monitoring = (now_monitoring != was_monitoring);
+                actions.refresh_status_bar = actions.update_monitoring;
+            }
+            return actions;
+        }
+
+        if (phase_ == AmbientPhase::kCooldown && monitoring_suspended_during_cooldown_ &&
+            post_close_cooldown_until_ms_ > cooldown_until_ms_) {
+            cooldown_until_ms_ = post_close_cooldown_until_ms_;
         }
         return actions;
     }
@@ -455,7 +537,7 @@ public:
         // Defense-in-depth: only `ambient_wake` may wake the device. In
         // `capture_only` (or `off`), any server action is handled as ignore.
         const bool allow_wake = (action == "wake") && (mode_ == AmbientMode::kAmbientWake) &&
-                                ctx.is_idle && !ctx.bilibili_active;
+                                CanAmbientRunInEnvironment(ctx);
         if (allow_wake) {
             actions.stop_audio_capture = true;
             actions.discard_send_queue = true;
@@ -463,19 +545,22 @@ public:
             actions.update_monitoring = true;
             actions.refresh_status_bar = true;
             channel_opened_by_ambient_ = false;
+            last_activity_ms_ = -1;
+            last_seen_external_channel_opened_ = ctx.channel_opened;
             ResetSessionState(AmbientPhase::kWakingUp);
             return actions;
         }
 
+        const bool was_monitoring = IsMonitoringDesired();
         actions.stop_audio_capture = true;
         actions.discard_send_queue = true;
         last_activity_ms_ = now_ms;
         if (CanMonitor(ctx)) {
-            EnterCooldown(now_ms, config_.ignore_cooldown_ms);
+            EnterCooldown(now_ms, config_.ignore_cooldown_ms, /*suspend_monitoring=*/false);
         } else {
             ResetSessionState(AmbientPhase::kInactive);
-            actions.update_monitoring = true;
-            actions.refresh_status_bar = true;
+            actions.update_monitoring = was_monitoring;
+            actions.refresh_status_bar = was_monitoring;
         }
         return actions;
     }
@@ -483,6 +568,14 @@ public:
     AmbientActions OnTick(int64_t now_ms, const AmbientContext& ctx) {
         if (auto expired = CheckExpiration(now_ms, ctx); expired.has_value()) {
             return *expired;
+        }
+
+        ObserveExternalChannel(now_ms, ctx);
+        if (!CanMonitor(ctx)) {
+            if (phase_ != AmbientPhase::kInactive) {
+                return OnEnvironmentChanged(now_ms, ctx);
+            }
+            return AmbientActions{};
         }
 
         AmbientActions actions;
@@ -504,26 +597,17 @@ public:
             if (awaiting_since_ms_ >= 0 &&
                 (now_ms - awaiting_since_ms_) >= config_.server_response_timeout_ms) {
                 last_activity_ms_ = now_ms;
-                if (CanMonitor(ctx)) {
-                    EnterCooldown(now_ms, config_.ignore_cooldown_ms);
-                } else {
-                    ResetSessionState(AmbientPhase::kInactive);
-                    actions.update_monitoring = true;
-                    actions.refresh_status_bar = true;
-                }
+                EnterCooldown(now_ms, config_.ignore_cooldown_ms, /*suspend_monitoring=*/false);
             }
             return actions;
         }
 
         if (phase_ == AmbientPhase::kCooldown) {
             if (now_ms >= cooldown_until_ms_) {
-                if (CanMonitor(ctx)) {
-                    ResetSessionState(AmbientPhase::kMonitoring);
-                } else {
-                    ResetSessionState(AmbientPhase::kInactive);
-                    actions.update_monitoring = true;
-                    actions.refresh_status_bar = true;
-                }
+                const bool was_monitoring = IsMonitoringDesired();
+                ResetSessionState(AmbientPhase::kMonitoring);
+                actions.update_monitoring = !was_monitoring;
+                actions.refresh_status_bar = !was_monitoring;
             }
             return actions;
         }
@@ -532,31 +616,86 @@ public:
             if (channel_opened_by_ambient_ && ctx.channel_opened && last_activity_ms_ >= 0 &&
                 (now_ms - last_activity_ms_) >= config_.idle_channel_keepalive_ms) {
                 actions.close_channel = true;
+                pending_ambient_self_close_ = true;
                 channel_opened_by_ambient_ = false;
+                last_activity_ms_ = -1;
             }
+            return actions;
+        }
+
+        if (phase_ == AmbientPhase::kInactive) {
+            const bool was_monitoring = IsMonitoringDesired();
+            EnterMonitoringOrPostCloseCooldown(now_ms);
+            const bool now_monitoring = IsMonitoringDesired();
+            actions.update_monitoring = (now_monitoring != was_monitoring);
+            actions.refresh_status_bar = actions.update_monitoring;
         }
 
         return actions;
     }
 
 private:
-    bool CanMonitor(const AmbientContext& ctx) const {
+    bool CanAmbientRunInEnvironment(const AmbientContext& ctx) const {
         return mode_ != AmbientMode::kOff && ctx.is_idle && !ctx.bilibili_active &&
-               ctx.supports_ambient_protocol;
+               ctx.supports_ambient_protocol && !ctx.manual_listen_hold_active;
+    }
+
+    bool CanMonitor(const AmbientContext& ctx) const {
+        if (!CanAmbientRunInEnvironment(ctx)) {
+            return false;
+        }
+        // Never monitor or send mode="ambient" while a non-ambient (conversation,
+        // push-to-talk, or server hot-keepalive) audio channel is open. Ambient may
+        // only monitor offline idle or reuse a channel opened by ambient itself.
+        if (ctx.channel_opened && !channel_opened_by_ambient_) {
+            return false;
+        }
+        return true;
+    }
+
+    void ObserveExternalChannel(int64_t now_ms, const AmbientContext& ctx) {
+        if (!ctx.is_idle) {
+            pending_ambient_self_close_ = false;
+        }
+        if (ctx.channel_opened && !channel_opened_by_ambient_) {
+            pending_ambient_self_close_ = false;
+            last_seen_external_channel_opened_ = true;
+        } else if (!ctx.channel_opened && last_seen_external_channel_opened_) {
+            last_seen_external_channel_opened_ = false;
+            ArmPostCloseCooldown(now_ms);
+        }
+    }
+
+    void ArmPostCloseCooldown(int64_t now_ms) {
+        if (config_.post_channel_close_cooldown_ms > 0) {
+            post_close_cooldown_until_ms_ = std::max(
+                post_close_cooldown_until_ms_, now_ms + config_.post_channel_close_cooldown_ms);
+        }
+    }
+
+    void EnterMonitoringOrPostCloseCooldown(int64_t now_ms) {
+        if (post_close_cooldown_until_ms_ > now_ms) {
+            EnterCooldown(now_ms, post_close_cooldown_until_ms_ - now_ms,
+                          /*suspend_monitoring=*/true);
+        } else {
+            ResetSessionState(AmbientPhase::kMonitoring);
+        }
     }
 
     void ResetSessionState(AmbientPhase next_phase) {
         phase_ = next_phase;
         vad_speaking_ = false;
+        monitoring_suspended_during_cooldown_ = false;
         segment_start_ms_ = -1;
         silence_start_ms_ = -1;
         awaiting_since_ms_ = -1;
         cooldown_until_ms_ = -1;
     }
 
-    void EnterCooldown(int64_t now_ms, int64_t cooldown_ms) {
+    void EnterCooldown(int64_t now_ms, int64_t cooldown_ms, bool suspend_monitoring = false) {
         phase_ = AmbientPhase::kCooldown;
         vad_speaking_ = false;
+        monitoring_suspended_during_cooldown_ = suspend_monitoring;
         segment_start_ms_ = -1;
         silence_start_ms_ = -1;
         awaiting_since_ms_ = -1;
@@ -569,18 +708,23 @@ private:
         }
 
         AmbientActions actions;
-        const bool was_monitoring = (phase_ != AmbientPhase::kInactive);
+        const bool was_monitoring = IsMonitoringDesired();
         if (phase_ == AmbientPhase::kOpeningChannel || phase_ == AmbientPhase::kStreaming) {
             actions.stop_audio_capture = true;
             actions.discard_send_queue = true;
         }
-        if (phase_ == AmbientPhase::kStreaming && ctx.channel_opened) {
+        if (phase_ == AmbientPhase::kStreaming && ctx.channel_opened &&
+            channel_opened_by_ambient_) {
             actions.send_stop_listening = true;
         }
         if (channel_opened_by_ambient_ && ctx.channel_opened && ctx.is_idle) {
             actions.close_channel = true;
-            channel_opened_by_ambient_ = false;
+            pending_ambient_self_close_ = true;
         }
+        channel_opened_by_ambient_ = false;
+        last_activity_ms_ = -1;
+        last_seen_external_channel_opened_ = false;
+        post_close_cooldown_until_ms_ = -1;
         mode_ = AmbientMode::kOff;
         expires_at_ms_ = 0;
         ResetSessionState(AmbientPhase::kInactive);
@@ -596,6 +740,10 @@ private:
     int64_t expires_at_ms_ = 0;
     bool vad_speaking_ = false;
     bool channel_opened_by_ambient_ = false;
+    bool pending_ambient_self_close_ = false;
+    bool last_seen_external_channel_opened_ = false;
+    bool monitoring_suspended_during_cooldown_ = false;
+    int64_t post_close_cooldown_until_ms_ = -1;
     int64_t segment_start_ms_ = -1;
     int64_t silence_start_ms_ = -1;
     int64_t awaiting_since_ms_ = -1;

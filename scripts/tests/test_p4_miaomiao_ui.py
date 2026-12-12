@@ -26,18 +26,23 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         self.assertIn("bilibili_playback_.IsActive()", idle_block)
         self.assertIn('display->SetEmotion("music")', idle_block)
         self.assertIn('display->SetEmotion(', idle_block)
-        self.assertIn('"standby"', idle_block)
+        self.assertIn('"sleepy"', idle_block)
+        self.assertNotIn('"standby"', idle_block)
         self.assertNotIn('"neutral"', idle_block)
 
         connecting_block = _extract_case_block(
             self.app_src, "case kDeviceStateConnecting:", "case kDeviceStateListening:"
         )
-        self.assertIn('display->SetEmotion("thinking");', connecting_block)
+        self.assertIn('display->SetEmotion("listening");', connecting_block)
+        self.assertIn("pending_manual_listening_", connecting_block)
+        self.assertIn("Lang::Strings::PTT_CONNECTING", connecting_block)
+        self.assertIn("Lang::Strings::CONNECTING", connecting_block)
 
         listening_block = _extract_case_block(
             self.app_src, "case kDeviceStateListening:", "case kDeviceStateSpeaking:"
         )
         self.assertIn('display->SetEmotion("listening");', listening_block)
+        self.assertIn("Lang::Strings::PTT_LISTENING", listening_block)
 
     def test_bilibili_ready_finished_and_stop_emotion_hooks(self):
         ready_block = _extract_case_block(
@@ -53,7 +58,8 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
             "if (!bilibili_playback_.Start())",
         )
         self.assertIn("GetDeviceState() == kDeviceStateIdle", finished_block)
-        self.assertIn('board.GetDisplay()->SetEmotion("standby");', finished_block)
+        self.assertIn('board.GetDisplay()->SetEmotion("sleepy");', finished_block)
+        self.assertNotIn('"standby"', finished_block)
 
         stop_match = re.search(
             r"bool Application::StopBilibiliPlayback\(\)\s*\{.*?\n\}",
@@ -63,9 +69,10 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         self.assertIsNotNone(stop_match, "Application::StopBilibiliPlayback not found")
         stop_block = stop_match.group(0)
         self.assertIn("GetDeviceState() == kDeviceStateIdle", stop_block)
-        self.assertIn('board.GetDisplay()->SetEmotion("standby");', stop_block)
+        self.assertIn('board.GetDisplay()->SetEmotion("sleepy");', stop_block)
+        self.assertNotIn('"standby"', stop_block)
 
-    def test_dismiss_alert_restores_standby_or_music(self):
+    def test_dismiss_alert_restores_sleepy_or_music(self):
         dismiss_match = re.search(
             r"void Application::DismissAlert\(\)\s*\{.*?\n\}",
             self.app_src,
@@ -73,7 +80,8 @@ class P4MiaoMiaoStateHooksTests(unittest.TestCase):
         )
         self.assertIsNotNone(dismiss_match, "Application::DismissAlert not found")
         dismiss_block = dismiss_match.group(0)
-        self.assertIn('"standby"', dismiss_block)
+        self.assertIn('"sleepy"', dismiss_block)
+        self.assertNotIn('"standby"', dismiss_block)
         self.assertIn('"music"', dismiss_block)
 
     def test_lcd_display_set_emotion_falls_back_to_neutral_for_legacy_assets(self):

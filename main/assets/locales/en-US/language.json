@@ -24,6 +24,7 @@
         "AMBIENT_CAPTURING": "Capturing",
         "CONNECT_TO": "Connect to ",
         "CONNECTING": "Connecting...",
+        "PTT_CONNECTING": "Connecting, keep holding...",
         "CONNECTION_SUCCESSFUL": "Connection Successful",
         "CONNECTED_TO": "Connected to ",
         "LISTENING": "Listening...",

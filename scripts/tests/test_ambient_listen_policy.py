@@ -23,7 +23,8 @@ AMBIENT_POLICY_TEST_DRIVER = r"""
 #include "ambient_listen_policy.h"
 
 static AmbientContext MakeIdleWsCtx(bool channel_opened = false, bool bilibili_active = false,
-                                    bool playback_idle = true, bool voice_detected = false) {
+                                    bool playback_idle = true, bool voice_detected = false,
+                                    bool manual_listen_hold_active = false) {
     AmbientContext ctx;
     ctx.is_idle = true;
     ctx.bilibili_active = bilibili_active;
@@ -31,6 +32,7 @@ static AmbientContext MakeIdleWsCtx(bool channel_opened = false, bool bilibili_a
     ctx.channel_opened = channel_opened;
     ctx.playback_idle = playback_idle;
     ctx.voice_detected = voice_detected;
+    ctx.manual_listen_hold_active = manual_listen_hold_active;
     return ctx;
 }
 
@@ -186,7 +188,7 @@ static void TestCaptureOnlyFullFlowCooldownAndWakeDefense() {
 
 static void TestAmbientWakeHandoffAndMultiTurnRecovery() {
     AmbientListenPolicy policy;
-    auto ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
 
     auto a1 = policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
     assert(a1.update_monitoring);
@@ -195,13 +197,18 @@ static void TestAmbientWakeHandoffAndMultiTurnRecovery() {
 
     // Early server wake (SileroVAD triggers while firmware is still streaming).
     auto a2 = policy.OnVadChange(true, 2000, ctx);
-    assert(a2.start_audio_capture && a2.send_start_ambient && !a2.open_channel);
+    assert(a2.start_audio_capture && a2.open_channel && !a2.send_start_ambient);
+    ctx.channel_opened = true;
+    ctx.voice_detected = true;
+    auto a2b = policy.OnChannelOpenResult(true, 2150, ctx);
+    assert(a2b.send_start_ambient);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
 
     auto a3 = policy.OnServerAmbientResponse("wake", "yaya_keyword", 3200, ctx);
     assert(a3.wake_device);
     assert(a3.stop_audio_capture && a3.discard_send_queue && a3.update_monitoring);
     assert(policy.GetPhase() == AmbientPhase::kWakingUp);
+    assert(!policy.IsMonitoringDesired());
 
     // Device leaves idle (Speaking -> Listening multi-turn).
     AmbientContext speaking_ctx = ctx;
@@ -210,25 +217,30 @@ static void TestAmbientWakeHandoffAndMultiTurnRecovery() {
     assert(policy.GetPhase() == AmbientPhase::kInactive);
     assert(!a4.close_channel);  // Never close active chat WSS!
 
-    // Conversation ends -> returns to idle -> automatically resumes kMonitoring.
+    // Conversation ends and channel closes -> enters 3000 ms post-close cooldown,
+    // then resumes kMonitoring cleanly.
     auto idle_ctx = MakeIdleWsCtx(/*channel_opened=*/false);
     auto a5 = policy.OnEnvironmentChanged(25000, idle_ctx);
-    assert(a5.update_monitoring);
+    assert(!a5.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+    auto a5b = policy.OnTick(28000, idle_ctx);
+    assert(a5b.update_monitoring);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 
     // Second wake via yaya_voice after listen:stop (kAwaitingServer).
-    auto a6 = policy.OnVadChange(true, 26000, idle_ctx);
+    auto a6 = policy.OnVadChange(true, 29000, idle_ctx);
     assert(a6.open_channel);
     idle_ctx.channel_opened = true;
     idle_ctx.voice_detected = false;  // Speech ended during WSS open!
-    auto a7 = policy.OnChannelOpenResult(true, 26300, idle_ctx);
+    auto a7 = policy.OnChannelOpenResult(true, 29300, idle_ctx);
     assert(a7.send_start_ambient);
-    // Silence timer must already be armed at 26300 so 27400 triggers listen:stop!
-    auto a8 = policy.OnTick(27400, idle_ctx);
+    // Silence timer must already be armed at 29300 so 30400 triggers listen:stop!
+    auto a8 = policy.OnTick(30400, idle_ctx);
     assert(a8.send_stop_listening);
     assert(policy.GetPhase() == AmbientPhase::kAwaitingServer);
 
-    auto a9 = policy.OnServerAmbientResponse("wake", "yaya_voice", 27900, idle_ctx);
+    auto a9 = policy.OnServerAmbientResponse("wake", "yaya_voice", 30900, idle_ctx);
     assert(a9.wake_device);
     assert(policy.GetPhase() == AmbientPhase::kWakingUp);
 }
@@ -339,8 +351,12 @@ static void TestMaxSegmentConnectFailureAndServerTimeout() {
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 
     // 2. Max segment duration cap (11000 ms) during continuous speech.
+    auto o1 = policy.OnVadChange(true, 10000, ctx);
+    assert(o1.open_channel);
     ctx.channel_opened = true;
-    policy.OnVadChange(true, 10000, ctx);
+    ctx.voice_detected = true;
+    auto o2 = policy.OnChannelOpenResult(true, 10100, ctx);
+    assert(o2.send_start_ambient);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
     auto t1 = policy.OnTick(20999, ctx);
     assert(!t1.send_stop_listening);
@@ -359,7 +375,7 @@ static void TestMaxSegmentConnectFailureAndServerTimeout() {
 
 static void TestAllServerIgnoreReasonsAndDisconnect() {
     AmbientListenPolicy policy;
-    auto ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
     policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
 
     const char* reasons[] = {
@@ -368,9 +384,19 @@ static void TestAllServerIgnoreReasonsAndDisconnect() {
         "ambient_off",
     };
     int64_t t = 2000;
+    bool first = true;
     for (const char* reason : reasons) {
         auto s = policy.OnVadChange(true, t, ctx);
-        assert(s.send_start_ambient);
+        if (first) {
+            assert(s.open_channel && !s.send_start_ambient);
+            ctx.channel_opened = true;
+            ctx.voice_detected = true;
+            auto opened = policy.OnChannelOpenResult(true, t + 100, ctx);
+            assert(opened.send_start_ambient);
+            first = false;
+        } else {
+            assert(s.send_start_ambient && !s.open_channel);
+        }
         auto ig = policy.OnServerAmbientResponse("ignore", reason, t + 500, ctx);
         assert(!ig.wake_device && ig.stop_audio_capture && ig.discard_send_queue);
         assert(policy.GetPhase() == AmbientPhase::kCooldown);
@@ -386,6 +412,221 @@ static void TestAllServerIgnoreReasonsAndDisconnect() {
     assert(dc.stop_audio_capture && dc.discard_send_queue);
     assert(policy.GetPhase() == AmbientPhase::kCooldown);
     policy.OnTick(t + 1300, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+}
+
+static void TestPttHotChannelBlocksAmbientAndResumesAfterCooldown() {
+    AmbientListenPolicy policy;
+    auto offline_ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    auto a0 = policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, offline_ctx);
+    assert(a0.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 1. User starts PTT -> preempts ambient, enters Connecting -> Listening (hot WSS open).
+    auto ptt_start_ctx = MakeIdleWsCtx(/*channel_opened=*/false, false, true, false,
+                                       /*manual_listen_hold_active=*/true);
+    auto p0 = policy.OnPreempted(2000, ptt_start_ctx);
+    assert(!p0.close_channel && p0.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    AmbientContext listening_ctx;
+    listening_ctx.is_idle = false;
+    listening_ctx.supports_ambient_protocol = true;
+    listening_ctx.channel_opened = true;
+    listening_ctx.manual_listen_hold_active = true;
+    policy.OnEnvironmentChanged(2200, listening_ctx);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    // 2. User releases PTT (listen:stop -> Idle) while hot WSS stays open awaiting server reply!
+    auto hot_idle_ctx = MakeIdleWsCtx(/*channel_opened=*/true);
+    auto r1 = policy.OnEnvironmentChanged(5000, hot_idle_ctx);
+    assert(!r1.update_monitoring && !r1.open_channel && !r1.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    assert(!policy.IsMonitoringDesired());
+    assert(!policy.GetStatus(5000).monitoring_now);
+
+    // Room voice while waiting for server reply MUST NEVER trigger mode="ambient"!
+    auto v1 = policy.OnVadChange(true, 5300, hot_idle_ctx);
+    assert(!v1.start_audio_capture && !v1.open_channel && !v1.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    auto tk1 = policy.OnTick(5800, hot_idle_ctx);
+    assert(!tk1.update_monitoring && !tk1.open_channel && !tk1.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    // 3. Server replies (Speaking -> tts:stop -> Idle with hot keepalive WSS still open).
+    AmbientContext speaking_ctx = hot_idle_ctx;
+    speaking_ctx.is_idle = false;
+    policy.OnEnvironmentChanged(6200, speaking_ctx);
+    auto r2 = policy.OnEnvironmentChanged(12000, hot_idle_ctx);
+    assert(!r2.update_monitoring && !r2.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    auto v2 = policy.OnVadChange(true, 13000, hot_idle_ctx);
+    assert(!v2.start_audio_capture && !v2.send_start_ambient && !v2.open_channel);
+
+    // 4. Turn 2 PTT on the warm keepalive channel: OnPreempted is a no-op (never closes WSS).
+    auto p2 = policy.OnPreempted(15000, hot_idle_ctx);
+    assert(!p2.close_channel && !p2.update_monitoring);
+
+    // 5. Server eventually closes idle hot WSS at 30000 ms -> enters 3000 ms silent cooldown!
+    auto dc = policy.OnChannelClosed(30000, offline_ctx);
+    assert(!dc.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+    assert(!policy.GetStatus(30000).monitoring_now);
+    assert(policy.ShouldRunFastTimer());
+
+    // Before 3000 ms elapses, VAD and ticks stay suspended.
+    auto v3 = policy.OnVadChange(true, 31500, offline_ctx);
+    assert(!v3.start_audio_capture && !v3.open_channel && !v3.send_start_ambient);
+    auto tk2 = policy.OnTick(32999, offline_ctx);
+    assert(!tk2.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+
+    // At 33000 ms (>= 3000 ms post-close cooldown), ambient resumes monitoring cleanly!
+    auto tk3 = policy.OnTick(33000, offline_ctx);
+    assert(tk3.update_monitoring && tk3.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.IsMonitoringDesired());
+
+    // Offline speech now opens a fresh ambient channel cleanly.
+    auto v4 = policy.OnVadChange(true, 34000, offline_ctx);
+    assert(v4.start_audio_capture && v4.open_channel && !v4.send_start_ambient);
+}
+
+static void TestCloseDuringSpeakingAndManualHoldSuppression() {
+    AmbientListenPolicy policy;
+    auto offline_ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kCaptureOnly, 60, 1000, offline_ctx);
+    assert(policy.ShouldShowCapturingStatus());
+
+    // Enter Speaking on a conversation channel.
+    AmbientContext speaking_ctx;
+    speaking_ctx.is_idle = false;
+    speaking_ctx.supports_ambient_protocol = true;
+    speaking_ctx.channel_opened = true;
+    policy.OnEnvironmentChanged(2000, speaking_ctx);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    assert(!policy.ShouldShowCapturingStatus());
+
+    // Channel closes while still in Speaking at 10000 ms; Idle arrives 10 ms later.
+    speaking_ctx.channel_opened = false;
+    policy.OnChannelClosed(10000, speaking_ctx);
+    auto idle_enter = policy.OnEnvironmentChanged(10010, offline_ctx);
+    assert(!idle_enter.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+    assert(!policy.ShouldShowCapturingStatus());  // Must not show "采声中" during suspended cooldown.
+
+    // Still suspended at 12999 ms, resumes at 13000 ms.
+    assert(!policy.OnTick(12999, offline_ctx).update_monitoring);
+    auto resumed = policy.OnTick(13000, offline_ctx);
+    assert(resumed.update_monitoring && resumed.refresh_status_bar);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.ShouldShowCapturingStatus());
+
+    // If user starts holding PTT while ambient is opening WSS, OnChannelOpenResult
+    // MUST refuse to start ambient streaming and MUST NOT close the freshly opened WSS.
+    auto open_act = policy.OnVadChange(true, 15000, offline_ctx);
+    assert(open_act.open_channel);
+    auto ptt_hold_ctx = MakeIdleWsCtx(/*channel_opened=*/true, false, true, true,
+                                      /*manual_listen_hold_active=*/true);
+    auto res = policy.OnChannelOpenResult(true, 15400, ptt_hold_ctx);
+    assert(!res.send_start_ambient && !res.close_channel);
+    assert(res.stop_audio_capture && res.discard_send_queue && res.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    assert(!policy.IsChannelOpenedByAmbient());
+}
+
+static void TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff() {
+    AmbientListenPolicy policy;
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
+
+    // 1. Ambient opens WSS #1, receives ignore at t=5000, releases keepalive at t=50000.
+    policy.OnVadChange(true, 2000, ctx);
+    ctx.channel_opened = true;
+    ctx.voice_detected = true;
+    policy.OnChannelOpenResult(true, 2200, ctx);
+    policy.OnServerAmbientResponse("ignore", "not_target_speaker", 5000, ctx);
+    policy.OnTick(6000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.IsChannelOpenedByAmbient());
+
+    auto ka = policy.OnTick(50000, ctx);
+    assert(ka.close_channel);
+    assert(!policy.IsChannelOpenedByAmbient());
+
+    // Synchronous/queued OnChannelClosed from ambient self-close must NOT arm external cooldown.
+    ctx.channel_opened = false;
+    auto self_dc = policy.OnChannelClosed(50001, ctx);
+    assert(!self_dc.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 2. 100 s later (t=150000), ambient opens WSS #2 -> last_activity_ms_ must be fresh!
+    auto open2 = policy.OnVadChange(true, 150000, ctx);
+    assert(open2.open_channel);
+    ctx.channel_opened = true;
+    ctx.voice_detected = true;
+    auto res2 = policy.OnChannelOpenResult(true, 150200, ctx);
+    assert(res2.send_start_ambient);
+    policy.OnServerAmbientResponse("ignore", "no_keyword", 152000, ctx);
+    policy.OnTick(153000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(!policy.OnTick(153500, ctx).close_channel);
+
+    // 3. PTT preempts while ambient is silently kMonitoring on WSS #2 -> keeps WSS open (0 ms!)
+    //    and hands ownership to external conversation so returning to Idle does NOT hijack it.
+    auto handoff = policy.OnPreempted(160000, ctx);
+    assert(!handoff.close_channel && handoff.update_monitoring);
+    assert(!policy.IsChannelOpenedByAmbient());
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+
+    auto back_idle_hot = policy.OnEnvironmentChanged(165000, ctx);
+    assert(!back_idle_hot.update_monitoring && !back_idle_hot.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    assert(!policy.OnVadChange(true, 165500, ctx).send_start_ambient);
+
+    // Once that handed-off conversation channel closes, enforce 3000 ms cooldown.
+    ctx.channel_opened = false;
+    policy.OnChannelClosed(180000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+    assert(policy.OnTick(183000, ctx).update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 4. Preempt during active ambient streaming (sets close_channel=true); even if the
+    //    superseded OnChannelClosed never reaches the policy because PTT bumped generation
+    //    and entered Connecting, the subsequent PTT channel close must STILL enforce 3000 ms cooldown.
+    policy.OnVadChange(true, 190000, ctx);
+    ctx.channel_opened = true;
+    ctx.voice_detected = true;
+    policy.OnChannelOpenResult(true, 190150, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kStreaming);
+    auto preempt_active = policy.OnPreempted(190500, ctx);
+    assert(preempt_active.close_channel);
+
+    // Superseded ambient OnChannelClosed is skipped; PTT moves to Connecting/Listening then Idle.
+    AmbientContext ptt_connecting = ctx;
+    ptt_connecting.is_idle = false;
+    ptt_connecting.channel_opened = false;
+    policy.OnEnvironmentChanged(190505, ptt_connecting);
+    ptt_connecting.channel_opened = true;
+    policy.OnEnvironmentChanged(191200, ptt_connecting);
+
+    // PTT releases to Idle (hot WSS open) -> ambient stays Inactive.
+    auto ptt_hot_idle = MakeIdleWsCtx(/*channel_opened=*/true);
+    policy.OnEnvironmentChanged(194000, ptt_hot_idle);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
+    assert(!policy.IsMonitoringDesired());
+
+    // PTT hot WSS closes at 210000 -> MUST enforce full 3000 ms post-close cooldown!
+    auto ptt_offline = MakeIdleWsCtx(/*channel_opened=*/false);
+    policy.OnChannelClosed(210000, ptt_offline);
+    assert(policy.GetPhase() == AmbientPhase::kCooldown);
+    assert(!policy.IsMonitoringDesired());
+    assert(!policy.OnTick(212999, ptt_offline).update_monitoring);
+    assert(policy.OnTick(213000, ptt_offline).update_monitoring);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 }
 
@@ -415,6 +656,12 @@ int main(int argc, char** argv) {
         TestMaxSegmentConnectFailureAndServerTimeout();
     } else if (std::strcmp(name, "ignore_reasons") == 0) {
         TestAllServerIgnoreReasonsAndDisconnect();
+    } else if (std::strcmp(name, "ptt_hot_channel") == 0) {
+        TestPttHotChannelBlocksAmbientAndResumesAfterCooldown();
+    } else if (std::strcmp(name, "close_speaking_hold") == 0) {
+        TestCloseDuringSpeakingAndManualHoldSuppression();
+    } else if (std::strcmp(name, "keepalive_handoff") == 0) {
+        TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff();
     } else {
         std::fprintf(stderr, "Unknown case: %s\n", name);
         return 2;
@@ -437,7 +684,7 @@ class AmbientListenPolicyHostTests(unittest.TestCase):
         compile_res = subprocess.run(
             [
                 "g++",
-                "-std=c++20",
+                "-std=c++23",
                 "-Wall",
                 "-Wextra",
                 "-Werror",
@@ -510,6 +757,15 @@ class AmbientListenPolicyHostTests(unittest.TestCase):
 
     def test_all_server_ignore_reasons_and_disconnect_recovery(self):
         self._run_case("ignore_reasons")
+
+    def test_ptt_hot_channel_blocks_ambient_and_resumes_after_cooldown(self):
+        self._run_case("ptt_hot_channel")
+
+    def test_close_during_speaking_and_manual_hold_suppression(self):
+        self._run_case("close_speaking_hold")
+
+    def test_ambient_keepalive_no_stale_timestamp_and_warm_handoff(self):
+        self._run_case("keepalive_handoff")
 
 
 class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
@@ -601,6 +857,31 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         # Status bar micro-hint in idle capture_only mode and silent connect guard.
         self.assertIn("Lang::Strings::AMBIENT_CAPTURING", app_cc)
         self.assertIn("ambient_silent_opening_", app_cc)
+        self.assertIn("audio_channel_generation_", app_cc)
+        self.assertIn("closed_while_idle", app_cc)
+        self.assertIn("ctx.manual_listen_hold_active", app_cc)
+        self.assertIn("ambient_policy_.IsChannelOpenedByAmbient()", app_cc)
+
+        # ContinueAmbientOpenAudioChannel must never hijack an already-opened channel
+        # or send mode="ambient" if PTT/WakeWord arrived during the handshake.
+        cont_match = re.search(
+            r"void Application::ContinueAmbientOpenAudioChannel\(\)\s*\{.*?\n\}",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(cont_match)
+        cont_body = cont_match.group(0)
+        self.assertIn("protocol_->IsAudioChannelOpened()", cont_body)
+        self.assertIn("has_pending_preemption()", cont_body)
+
+        # HandleStopListeningEvent must keep the open WebSocket hot (never close it).
+        stop_match = re.search(
+            r"void Application::HandleStopListeningEvent\(\)\s*\{.*?\n\}",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(stop_match)
+        self.assertNotIn("CloseAudioChannel(", stop_match.group(0))
 
     def test_cores3_registers_ambient_mcp_tools_with_nvs_privacy_guard(self):
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")
