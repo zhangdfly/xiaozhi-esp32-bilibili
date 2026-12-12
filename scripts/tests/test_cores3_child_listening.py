@@ -186,8 +186,8 @@ static void TestDisabledAndShortTapAndRuntimeSwitch() {
 static void TestPushToTalkDefaultsAndMarginValidation() {
     CoreS3TouchGuard default_guard;
     assert(default_guard.GetMode() == TouchChatMode::kPushToTalk);
-    assert(default_guard.GetEdgeMarginX() == 56);
-    assert(default_guard.GetEdgeMarginY() == 48);
+    assert(default_guard.GetEdgeMarginX() == 20);
+    assert(default_guard.GetEdgeMarginY() == 18);
     assert(default_guard.GetScreenWidth() == 320);
     assert(default_guard.GetScreenHeight() == 240);
     assert(CoreS3TouchGuard::GetPttPressDebounceMs() == 120);
@@ -201,7 +201,7 @@ static void TestPushToTalkDefaultsAndMarginValidation() {
 
     assert(!IsValidCoreS3EdgeMarginX(-1));
     assert(IsValidCoreS3EdgeMarginX(0));
-    assert(IsValidCoreS3EdgeMarginX(56));
+    assert(IsValidCoreS3EdgeMarginX(20));
     assert(IsValidCoreS3EdgeMarginX(120));
     assert(!IsValidCoreS3EdgeMarginX(121));
     assert(ClampCoreS3EdgeMarginX(-10) == 0);
@@ -209,20 +209,20 @@ static void TestPushToTalkDefaultsAndMarginValidation() {
 
     assert(!IsValidCoreS3EdgeMarginY(-1));
     assert(IsValidCoreS3EdgeMarginY(0));
-    assert(IsValidCoreS3EdgeMarginY(48));
+    assert(IsValidCoreS3EdgeMarginY(18));
     assert(IsValidCoreS3EdgeMarginY(90));
     assert(!IsValidCoreS3EdgeMarginY(91));
     assert(ClampCoreS3EdgeMarginY(-5) == 0);
     assert(ClampCoreS3EdgeMarginY(150) == 90);
 
-    // Exact default safe-zone boundaries: x in [56, 263], y in [48, 191].
-    assert(default_guard.IsInCenterSafeZone(56, 48));
-    assert(default_guard.IsInCenterSafeZone(263, 191));
+    // Exact default safe-zone boundaries: x in [20, 299] (280 px), y in [18, 221] (204 px).
+    assert(default_guard.IsInCenterSafeZone(20, 18));
+    assert(default_guard.IsInCenterSafeZone(299, 221));
     assert(default_guard.IsInCenterSafeZone(160, 120));
-    assert(!default_guard.IsInCenterSafeZone(55, 120));
-    assert(!default_guard.IsInCenterSafeZone(264, 120));
-    assert(!default_guard.IsInCenterSafeZone(160, 47));
-    assert(!default_guard.IsInCenterSafeZone(160, 192));
+    assert(!default_guard.IsInCenterSafeZone(19, 120));
+    assert(!default_guard.IsInCenterSafeZone(300, 120));
+    assert(!default_guard.IsInCenterSafeZone(160, 17));
+    assert(!default_guard.IsInCenterSafeZone(160, 222));
     assert(!default_guard.IsInCenterSafeZone(-1, 120));
     assert(!default_guard.IsInCenterSafeZone(320, 120));
     assert(!default_guard.IsInCenterSafeZone(160, -1));
@@ -249,7 +249,7 @@ static void TestPushToTalkDefaultsAndMarginValidation() {
 }
 
 static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
-    CoreS3TouchGuard guard;  // Defaults to kPushToTalk, 56x48 margins.
+    CoreS3TouchGuard guard;  // Defaults to kPushToTalk, 20x18 margins.
 
     // Four edges and corners are 100% rejected even if held long or slid into center.
     struct EdgePoint {
@@ -257,10 +257,10 @@ static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
         int y;
     };
     const EdgePoint edges[] = {
-        {55, 120},   // Left dead zone
-        {264, 120},  // Right dead zone
-        {160, 47},   // Top dead zone
-        {160, 192},  // Bottom dead zone
+        {19, 120},   // Left dead zone
+        {300, 120},  // Right dead zone
+        {160, 17},   // Top dead zone
+        {160, 222},  // Bottom dead zone
         {0, 0},      // Top-left corner
         {319, 239},  // Bottom-right corner
     };
@@ -276,21 +276,61 @@ static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
         t += 3000;
     }
 
-    // Swiping from center straight out to bezel during the 120 ms debounce is rejected.
-    assert(guard.Update(1, 60, 120, t, false) == TouchAction::kNone);
-    assert(guard.Update(1, 10, 120, t + 40, false) == TouchAction::kNone);
+    // Swiping from center straight out to bezel during the 120 ms debounce is rejected
+    // (debounce slack is 16 px -> x in [4, 315], y in [2, 237] for 20x18 margins).
+    assert(guard.Update(1, 25, 120, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 3, 120, t + 40, false) == TouchAction::kNone);
     assert(guard.Update(1, 160, 120, t + 140, false) == TouchAction::kNone);
     assert(!guard.IsPttActive());
     assert(ReleaseFullyXY(guard, 160, 120, t + 500, false) == TouchAction::kNone);
     t += 1000;
 
-    // Strict boundary landing at (56, 48) and (263, 191) activates cleanly after 120 ms.
-    assert(guard.Update(1, 56, 48, t, false) == TouchAction::kNone);
-    assert(guard.Update(1, 56, 48, t + 100, false) == TouchAction::kNone);
-    assert(guard.Update(1, 56, 48, t + 120, false) == TouchAction::kPttStart);
-    assert(guard.IsPttActive());
-    assert(ReleaseFullyXY(guard, 56, 48, t + 600, false) == TouchAction::kPttCommit);
+    assert(guard.Update(1, 160, 20, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 1, t + 40, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 140, false) == TouchAction::kNone);
     assert(!guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 160, 120, t + 500, false) == TouchAction::kNone);
+    t += 1000;
+
+    // Slight finger wobble near the 20x18 boundary stays inside debounce hysteresis
+    // ([4, 315] x [2, 237]) and must NOT be narrowed or cancelled during the 120 ms debounce.
+    assert(guard.Update(1, 20, 18, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 4, 2, t + 60, false) == TouchAction::kNone);
+    assert(guard.Update(1, 4, 2, t + 120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 4, 2, t + 600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+    t += 1000;
+
+    assert(guard.Update(1, 299, 221, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 315, 237, t + 60, false) == TouchAction::kNone);
+    assert(guard.Update(1, 315, 237, t + 120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 315, 237, t + 600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+    t += 1000;
+
+    // Strict boundary landing at (20, 18) and (299, 221) activates cleanly after 120 ms.
+    assert(guard.Update(1, 20, 18, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 20, 18, t + 100, false) == TouchAction::kNone);
+    assert(guard.Update(1, 20, 18, t + 120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 20, 18, t + 600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+    t += 1000;
+
+    assert(guard.Update(1, 299, 221, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 299, 221, t + 120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 299, 221, t + 600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+
+    // Narrow custom margins (< 16 px hysteresis) clamp debounce slack to 0 without narrowing.
+    CoreS3TouchGuard narrow_guard(TouchChatMode::kPushToTalk, kCoreS3DefaultLongPressMs, 10, 10);
+    assert(narrow_guard.Update(1, 10, 10, 1000, false) == TouchAction::kNone);
+    assert(narrow_guard.Update(1, 0, 0, 1060, false) == TouchAction::kNone);
+    assert(narrow_guard.Update(1, 0, 0, 1120, false) == TouchAction::kPttStart);
+    assert(ReleaseFullyXY(narrow_guard, 0, 0, 1600, false) == TouchAction::kPttCommit);
 }
 
 static void TestPushToTalkDebounceCancelCommitDriftAndGlitch() {
@@ -319,14 +359,14 @@ static void TestPushToTalkDebounceCancelCommitDriftAndGlitch() {
     assert(guard.Update(1, 160, 120, 8000, false) == TouchAction::kNone);
     assert(guard.Update(1, 160, 120, 8120, false) == TouchAction::kPttStart);
     // Small hand drift outside safe center zone while holding.
-    assert(guard.Update(1, 30, 120, 8300, false) == TouchAction::kNone);
-    assert(guard.Update(1, 290, 210, 8500, false) == TouchAction::kNone);
+    assert(guard.Update(1, 8, 120, 8300, false) == TouchAction::kNone);
+    assert(guard.Update(1, 310, 230, 8500, false) == TouchAction::kNone);
     // Transient 40 ms capacitive dropout (2 polls of num=0) recovers cleanly.
-    assert(guard.Update(0, 290, 210, 8520, false) == TouchAction::kNone);
-    assert(guard.Update(0, 290, 210, 8540, false) == TouchAction::kNone);
-    assert(guard.Update(1, 285, 205, 8560, false) == TouchAction::kNone);
+    assert(guard.Update(0, 310, 230, 8520, false) == TouchAction::kNone);
+    assert(guard.Update(0, 310, 230, 8540, false) == TouchAction::kNone);
+    assert(guard.Update(1, 305, 225, 8560, false) == TouchAction::kNone);
     assert(guard.IsPttActive());
-    assert(ReleaseFullyXY(guard, 285, 205, 9200, false) == TouchAction::kPttCommit);
+    assert(ReleaseFullyXY(guard, 305, 225, 9200, false) == TouchAction::kPttCommit);
 }
 
 static void TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch() {
@@ -1161,6 +1201,10 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "IsValidCoreS3EdgeMarginY",
             "margin_x_prop.is_explicitly_set()",
             "margin_y_prop.is_explicitly_set()",
+            "kCoreS3DefaultEdgeMarginX",
+            "kCoreS3DefaultEdgeMarginY",
+            "default 20",
+            "default 18",
         ):
             self.assertIn(token, board_cc, f"Missing expected PTT token in m5stack_core_s3.cc: {token}")
 

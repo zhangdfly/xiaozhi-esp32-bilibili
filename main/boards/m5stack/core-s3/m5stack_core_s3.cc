@@ -309,10 +309,10 @@ private:
             "Set the CoreS3 touchscreen chat trigger mode to prevent accidental child touches.\n"
             "Valid `mode` values: `push_to_talk` (center-zone hold to speak with 4-layer edge and "
             "palm guard), `long_press` (continuous single-finger hold), `disabled` (voice wake "
-            "only), or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px) and "
-            "`edge_margin_y` (0-90 px) tune the PTT edge dead-zone. Boot-time short tap for Wi-Fi "
-            "provisioning is always preserved. Only call when an adult explicitly requests "
-            "changing touch mode.",
+            "only), or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px, default 20) "
+            "and `edge_margin_y` (0-90 px, default 18) tune the PTT edge dead-zone (default "
+            "280x204 px / 74.4% usable area). Boot-time short tap for Wi-Fi provisioning is always "
+            "preserved. Only call when an adult explicitly requests changing touch mode.",
             PropertyList({Property("mode", kPropertyTypeString),
                           Property("long_press_ms", kPropertyTypeInteger, 0, 0,
                                    kCoreS3MaxLongPressMs),
