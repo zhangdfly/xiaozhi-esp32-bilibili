@@ -204,8 +204,10 @@ private:
         TouchChatMode mode = TouchChatMode::kLongPress;
 #elif CONFIG_CORES3_TOUCH_CHAT_SHORT_TAP
         TouchChatMode mode = TouchChatMode::kShortTap;
-#else
+#elif CONFIG_CORES3_TOUCH_CHAT_PUSH_TO_TALK
         TouchChatMode mode = TouchChatMode::kPushToTalk;
+#else
+        TouchChatMode mode = TouchChatMode::kMusicInterruptOnly;
 #endif
 
 #ifdef CONFIG_CORES3_TOUCH_LONG_PRESS_MS
@@ -247,13 +249,24 @@ private:
     }
 
     void InitializeAmbientMode() {
+#if CONFIG_CORES3_DEFAULT_AMBIENT_WAKE
+        constexpr const char* kDefaultAmbientMode = "ambient_wake";
+#else
+        constexpr const char* kDefaultAmbientMode = "off";
+#endif
         Settings settings("audio", false);
-        const std::string saved_mode = settings.GetString("ambient_mode", "off");
-        if (auto parsed = ParseAmbientMode(saved_mode);
-            parsed.has_value() && *parsed != AmbientMode::kOff) {
+        const std::string saved_mode = settings.GetString("ambient_mode", "");
+        const bool has_persisted_mode = !saved_mode.empty();
+        auto parsed = ParseAmbientMode(has_persisted_mode ? saved_mode : kDefaultAmbientMode);
+        if (!parsed.has_value()) {
+            parsed = ParseAmbientMode(kDefaultAmbientMode);
+        }
+        if (parsed.has_value() && *parsed != AmbientMode::kOff) {
             Application::GetInstance().SetAmbientMode(*parsed, 0);
-            ESP_LOGI(TAG, "Restored persisted ambient mode from NVS: %s",
-                     AmbientModeToString(*parsed));
+            ESP_LOGI(TAG, "Initialized ambient mode (%s): %s",
+                     has_persisted_mode ? "NVS" : "default", AmbientModeToString(*parsed));
+        } else if (has_persisted_mode) {
+            ESP_LOGI(TAG, "Respecting persisted ambient mode from NVS: off");
         }
     }
 
@@ -293,9 +306,9 @@ private:
 
         mcp_server.AddTool(
             "self.touchpad.get_mode",
-            "Get the current CoreS3 touchscreen chat trigger mode (`push_to_talk`, `long_press`, "
-            "`disabled`, or `short_tap`), long-press threshold, center-zone edge margins, and PTT "
-            "timing parameters.",
+            "Get the current CoreS3 touchscreen chat trigger mode (`music_interrupt_only`, "
+            "`push_to_talk`, `long_press`, `disabled`, or `short_tap`), long-press threshold, "
+            "center-zone edge margins, and PTT timing parameters.",
             PropertyList(), [this](const PropertyList&) -> ToolResult {
                 cJSON* response = BuildTouchpadStatusJson();
                 if (response == nullptr) {
@@ -307,10 +320,12 @@ private:
         mcp_server.AddTool(
             "self.touchpad.set_mode",
             "Set the CoreS3 touchscreen chat trigger mode to prevent accidental child touches.\n"
-            "Valid `mode` values: `push_to_talk` (center-zone hold to speak with 4-layer edge and "
-            "palm guard), `long_press` (continuous single-finger hold), `disabled` (voice wake "
-            "only), or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px, default 20) "
-            "and `edge_margin_y` (0-90 px, default 18) tune the PTT edge dead-zone (default "
+            "Valid `mode` values: `music_interrupt_only` (center-zone 4-layer edge/palm guard "
+            "interrupts Bilibili music playback only; never interrupts speech or ambient "
+            "listening), `push_to_talk` (center-zone hold to speak with 4-layer edge and palm "
+            "guard), `long_press` (continuous single-finger hold), `disabled` (voice wake only), "
+            "or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px, default 20) and "
+            "`edge_margin_y` (0-90 px, default 18) tune the center-zone edge dead-zone (default "
             "280x204 px / 74.4% usable area). Boot-time short tap for Wi-Fi provisioning is always "
             "preserved. Only call when an adult explicitly requests changing touch mode.",
             PropertyList({Property("mode", kPropertyTypeString),
@@ -325,8 +340,8 @@ private:
                 auto parsed_mode = ParseTouchChatMode(mode_str);
                 if (!parsed_mode.has_value()) {
                     return std::unexpected(
-                        "Invalid touchpad mode: expected `push_to_talk`, `long_press`, "
-                        "`disabled`, or `short_tap`");
+                        "Invalid touchpad mode: expected `music_interrupt_only`, `push_to_talk`, "
+                        "`long_press`, `disabled`, or `short_tap`");
                 }
                 int long_press_ms = properties["long_press_ms"].value<int>();
                 if (long_press_ms != 0 && (long_press_ms < kCoreS3MinLongPressMs ||
@@ -519,9 +534,10 @@ private:
         auto& app = Application::GetInstance();
         const int64_t now_ms = esp_timer_get_time() / 1000;
         const bool is_starting = app.GetDeviceState() == kDeviceStateStarting;
+        const bool is_music_playing = app.IsBilibiliPlaying();
 
         switch (touch_guard_.Update(touch_point.num, touch_point.x, touch_point.y, now_ms,
-                                    is_starting)) {
+                                    is_starting, is_music_playing)) {
             case TouchAction::kEnterWifiConfig:
                 ESP_LOGI(TAG, "Boot short tap detected, entering Wi-Fi config mode");
                 EnterWifiConfigMode();
@@ -530,6 +546,11 @@ private:
                 ESP_LOGI(TAG, "Touchpad chat toggle triggered (mode=%s)",
                          TouchChatModeToString(touch_guard_.GetMode()));
                 app.ToggleChatState();
+                break;
+            case TouchAction::kInterruptMusic:
+                ESP_LOGI(TAG, "Touchpad music interrupt triggered at (%d, %d)", touch_point.x,
+                         touch_point.y);
+                app.InterruptMusicPlayback();
                 break;
             case TouchAction::kNotifyLongPressHint: {
                 const int32_t ms = touch_guard_.GetLongPressMs();

@@ -243,20 +243,32 @@ static void TestDeferredOpenDuringOfficialSpeaking() {
         // CRITICAL INVARIANTS while official intro TTS is speaking:
         // 1. ResetDecoder was NEVER called (no truncation of transition sentence!)
         // 2. MediaPlayer::Prepare was NEVER called (0 concurrent TLS / 0 Wi-Fi RX buffer pinning!)
+        // 3. IsActive() is true (keeps "music" emotion), while IsPlaying() is false (touch must NOT interrupt intro TTS!)
         assert(g_h.reset_decoder_calls == 0);
         assert(g_h.resolve_calls == 1);
         assert(g_h.prepare_calls == 0);
         assert(g_h.set_output_true_calls == 0);
+        assert(ctrl.IsActive());
+        assert(!ctrl.IsPlaying());
 
         // Server sends tts:stop, audio still draining -> still do NOT open stream yet!
         ctrl.OnServerTtsStopped();
         assert(g_h.prepare_calls == 0);
+        assert(ctrl.IsActive());
+        assert(!ctrl.IsPlaying());
 
         // Intro TTS drains -> NOW open GET /v1/play/ and enable output immediately!
         ctrl.OnAudioOutputDrained();
         assert(g_h.prepare_calls == 1);
         assert(g_h.last_prepared_url == g_h.next_resolve_url);
         assert(g_h.set_output_true_calls == 1);
+        assert(ctrl.IsActive());
+        assert(ctrl.IsPlaying());
+
+        // Stopping playback immediately clears both IsPlaying() and IsActive().
+        assert(ctrl.Stop());
+        assert(!ctrl.IsPlaying());
+        assert(!ctrl.IsActive());
     }
     JoinThreads();
 }
@@ -329,11 +341,18 @@ static void TestGraceTimerFiresOpensStreamWhenNoTts() {
         }
 
         assert(g_h.prepare_calls == 0);
+        assert(ctrl.IsActive());
+        assert(!ctrl.IsPlaying());
         auto* out_timer = FindTimer("bili_output");
         assert(out_timer != nullptr && out_timer->running);
         out_timer->cb(out_timer->arg);
         assert(g_h.prepare_calls == 1);
         assert(g_h.set_output_true_calls == 1);
+        assert(ctrl.IsPlaying());
+        // If server TTS interrupts playing music, IsPlaying() drops to false immediately.
+        assert(ctrl.OnServerTtsStarted());
+        assert(!ctrl.IsPlaying());
+        assert(ctrl.IsActive());
     }
     JoinThreads();
 }

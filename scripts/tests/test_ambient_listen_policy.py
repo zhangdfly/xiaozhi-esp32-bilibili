@@ -36,6 +36,21 @@ static AmbientContext MakeIdleWsCtx(bool channel_opened = false, bool bilibili_a
     return ctx;
 }
 
+// Helper exercising the default 180 ms local VAD onset debounce before triggering capture.
+static AmbientActions ConfirmSpeechOnset(AmbientListenPolicy& policy, int64_t onset_ms,
+                                         AmbientContext ctx) {
+    auto d0 = policy.OnVadChange(true, onset_ms, ctx);
+    assert(!d0.start_audio_capture && !d0.open_channel && !d0.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    assert(policy.ShouldRunFastTimer());
+    assert(!policy.IsSessionActive());
+    ctx.voice_detected = true;
+    auto d1 = policy.OnTick(onset_ms + 120, ctx);
+    assert(!d1.start_audio_capture && !d1.open_channel && !d1.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    return policy.OnTick(onset_ms + kAmbientDefaultVadOnsetDebounceMs, ctx);
+}
+
 static void TestModeParsingDurationAndNvsPrivacy() {
     assert(std::string(AmbientModeToString(AmbientMode::kOff)) == "off");
     assert(std::string(AmbientModeToString(AmbientMode::kCaptureOnly)) == "capture_only");
@@ -87,24 +102,111 @@ static void TestWireProtocolStartListeningSerialization() {
 }
 
 static void TestPreRollRingChronologicalAndBounded() {
+    // Default ring holds 8 frames (480 ms = 300 ms pre-onset + 180 ms onset debounce)
+    // so draining after 180 ms onset debounce retains the full 300 ms pre-roll intact.
+    assert(kAmbientDefaultPreRollFrames == 8);
+    assert(kAmbientDefaultVadOnsetDebounceMs == 180);
+    AmbientPreRollRing default_ring;
+    assert(default_ring.Capacity() == 8);
+    assert(default_ring.Empty());
+    // Push 2 old frames + 5 pre-onset frames (300 ms) + 3 onset-debounce frames (180 ms) = 10 frames.
+    for (int i = 0; i < 10; ++i) {
+        std::vector<int16_t> frame(960, static_cast<int16_t>(100 + i));
+        default_ring.Push(std::move(frame));
+    }
+    assert(default_ring.Size() == 8);
+    auto drained_default = default_ring.Drain();
+    assert(default_ring.Empty());
+    assert(drained_default.size() == 8);
+    for (size_t idx = 0; idx < 8; ++idx) {
+        assert(drained_default[idx].size() == 960);
+        // Frames 2..6 are the full 300 ms pre-onset; frames 7..9 are the 180 ms onset speech.
+        assert(drained_default[idx][0] == static_cast<int16_t>(102 + idx));
+    }
+
+    // Explicit 5-frame ring still bounds cleanly in chronological order.
     AmbientPreRollRing ring(5);
     assert(ring.Capacity() == 5);
-    assert(ring.Empty());
-
-    // Push 7 60ms frames (420 ms total); only the newest 5 (~300 ms) must be retained in order.
     for (int i = 0; i < 7; ++i) {
-        std::vector<int16_t> frame(960, static_cast<int16_t>(100 + i));
+        std::vector<int16_t> frame(960, static_cast<int16_t>(200 + i));
         ring.Push(std::move(frame));
     }
     assert(ring.Size() == 5);
-
     auto drained = ring.Drain();
-    assert(ring.Empty());
     assert(drained.size() == 5);
     for (size_t idx = 0; idx < 5; ++idx) {
-        assert(drained[idx].size() == 960);
-        assert(drained[idx][0] == static_cast<int16_t>(102 + idx));
+        assert(drained[idx][0] == static_cast<int16_t>(202 + idx));
     }
+}
+
+static void TestVadOnsetDebounceFiltersShortNoiseAndPreservesSpeech() {
+    AmbientListenPolicy policy;
+    auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
+    auto init = policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
+    assert(init.update_monitoring && init.refresh_status_bar);
+    assert(policy.ShouldShowAmbientWakeStatus());
+    assert(policy.IsAmbientWakeEnabled());
+    assert(!policy.ShouldShowCapturingStatus());
+
+    // 1. Short knock/noise bursts (< 180 ms: 60 ms, 120 ms, 179 ms) are locally discarded
+    //    with ZERO open_channel, ZERO start_audio_capture, ZERO send_start_ambient, ZERO cooldown.
+    for (int64_t dur : {int64_t{60}, int64_t{120}, int64_t{179}}) {
+        const int64_t t0 = 2000 + dur * 10;
+        auto s0 = policy.OnVadChange(true, t0, ctx);
+        assert(!s0.start_audio_capture && !s0.open_channel && !s0.send_start_ambient);
+        assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+        assert(policy.ShouldRunFastTimer());
+        assert(policy.IsMonitoringDesired());
+        assert(policy.ShouldShowAmbientWakeStatus());
+        assert(!policy.ShouldSendAudio() && !policy.ShouldBufferSendAudio());
+
+        AmbientContext speaking_ctx = ctx;
+        speaking_ctx.voice_detected = true;
+        auto tick = policy.OnTick(t0 + dur - 1, speaking_ctx);
+        assert(!tick.start_audio_capture && !tick.open_channel && !tick.send_start_ambient);
+        assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+
+        auto drop = policy.OnVadChange(false, t0 + dur, ctx);
+        assert(!drop.start_audio_capture && !drop.open_channel && !drop.send_start_ambient &&
+               !drop.send_stop_listening && !drop.close_channel);
+        assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+        assert(!policy.ShouldRunFastTimer());
+    }
+
+    // 2. If playback_idle flips false (chime) or voice_detected drops before 180 ms, OnTick cancels.
+    policy.OnVadChange(true, 10000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    auto chime_ctx = MakeIdleWsCtx(false, false, /*playback_idle=*/false, /*voice_detected=*/true);
+    auto c1 = policy.OnTick(10180, chime_ctx);
+    assert(!c1.open_channel && !c1.start_audio_capture);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    policy.OnVadChange(true, 11000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    auto dropped_vad_ctx = MakeIdleWsCtx(false, false, true, /*voice_detected=*/false);
+    auto c2 = policy.OnTick(11180, dropped_vad_ctx);
+    assert(!c2.open_channel && !c2.start_audio_capture);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+
+    // 3. Sustained speech >= 180 ms promotes cleanly at exact 180 ms (flushing full pre-roll ring).
+    auto go = ConfirmSpeechOnset(policy, 12000, ctx);
+    assert(go.start_audio_capture && go.open_channel && !go.send_start_ambient);
+    assert(policy.GetPhase() == AmbientPhase::kOpeningChannel);
+
+    // 4. Preemption during kOnsetDebouncing never closes an idle keepalive channel.
+    ctx.channel_opened = true;
+    ctx.voice_detected = true;
+    policy.OnChannelOpenResult(true, 12300, ctx);
+    policy.OnServerAmbientResponse("ignore", "too_short", 13000, ctx);
+    policy.OnTick(14000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.IsChannelOpenedByAmbient());
+
+    policy.OnVadChange(true, 15000, ctx);
+    assert(policy.GetPhase() == AmbientPhase::kOnsetDebouncing);
+    auto pre = policy.OnPreempted(15080, ctx);
+    assert(!pre.close_channel && !pre.stop_audio_capture && pre.update_monitoring);
+    assert(policy.GetPhase() == AmbientPhase::kInactive);
 }
 
 static void TestCaptureOnlyFullFlowCooldownAndWakeDefense() {
@@ -133,8 +235,8 @@ static void TestCaptureOnlyFullFlowCooldownAndWakeDefense() {
     assert(!a_chime.start_audio_capture && !a_chime.open_channel);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 
-    // Local VAD detects speech -> buffers pre-roll and silently opens WSS.
-    auto a2 = policy.OnVadChange(true, 2000, ctx);
+    // Local VAD detects sustained speech (>= 180 ms) -> buffers pre-roll and silently opens WSS.
+    auto a2 = ConfirmSpeechOnset(policy, 2000, ctx);
     assert(a2.start_audio_capture);
     assert(a2.open_channel);
     assert(!a2.send_start_ambient);
@@ -193,14 +295,15 @@ static void TestAmbientWakeHandoffAndMultiTurnRecovery() {
     auto a1 = policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
     assert(a1.update_monitoring);
     assert(!policy.ShouldShowCapturingStatus());  // Only capture_only shows "采声中".
+    assert(policy.ShouldShowAmbientWakeStatus());
     assert(policy.GetStatus(1000).remaining_minutes == 0);
 
     // Early server wake (SileroVAD triggers while firmware is still streaming).
-    auto a2 = policy.OnVadChange(true, 2000, ctx);
+    auto a2 = ConfirmSpeechOnset(policy, 2000, ctx);
     assert(a2.start_audio_capture && a2.open_channel && !a2.send_start_ambient);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    auto a2b = policy.OnChannelOpenResult(true, 2150, ctx);
+    auto a2b = policy.OnChannelOpenResult(true, 2350, ctx);
     assert(a2b.send_start_ambient);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
 
@@ -224,23 +327,26 @@ static void TestAmbientWakeHandoffAndMultiTurnRecovery() {
     assert(!a5.update_monitoring);
     assert(policy.GetPhase() == AmbientPhase::kCooldown);
     assert(!policy.IsMonitoringDesired());
+    assert(!policy.ShouldShowAmbientWakeStatus());
+    assert(policy.IsAmbientWakeEnabled());  // Keeps awake cat during 3 s post-close cooldown.
     auto a5b = policy.OnTick(28000, idle_ctx);
     assert(a5b.update_monitoring);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
+    assert(policy.ShouldShowAmbientWakeStatus());
 
     // Second wake via yaya_voice after listen:stop (kAwaitingServer).
-    auto a6 = policy.OnVadChange(true, 29000, idle_ctx);
+    auto a6 = ConfirmSpeechOnset(policy, 29000, idle_ctx);
     assert(a6.open_channel);
     idle_ctx.channel_opened = true;
     idle_ctx.voice_detected = false;  // Speech ended during WSS open!
-    auto a7 = policy.OnChannelOpenResult(true, 29300, idle_ctx);
+    auto a7 = policy.OnChannelOpenResult(true, 29500, idle_ctx);
     assert(a7.send_start_ambient);
-    // Silence timer must already be armed at 29300 so 30400 triggers listen:stop!
-    auto a8 = policy.OnTick(30400, idle_ctx);
+    // Silence timer must already be armed at 29500 so 30600 triggers listen:stop!
+    auto a8 = policy.OnTick(30600, idle_ctx);
     assert(a8.send_stop_listening);
     assert(policy.GetPhase() == AmbientPhase::kAwaitingServer);
 
-    auto a9 = policy.OnServerAmbientResponse("wake", "yaya_voice", 30900, idle_ctx);
+    auto a9 = policy.OnServerAmbientResponse("wake", "yaya_voice", 31100, idle_ctx);
     assert(a9.wake_device);
     assert(policy.GetPhase() == AmbientPhase::kWakingUp);
 }
@@ -254,10 +360,10 @@ static void TestTimedAutoExpiration() {
     assert(policy.GetRemainingMinutes(70001) == 1);
 
     // Start streaming right before expiry.
-    policy.OnVadChange(true, 128000, ctx);
+    ConfirmSpeechOnset(policy, 128000, ctx);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    policy.OnChannelOpenResult(true, 128200, ctx);
+    policy.OnChannelOpenResult(true, 128400, ctx);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
 
     // Expire at 130000 ms -> auto-reverts to kOff, stops stream, closes ambient WSS.
@@ -276,10 +382,10 @@ static void TestBilibiliAndProtocolMutualExclusion() {
     auto ctx = MakeIdleWsCtx(/*channel_opened=*/false);
 
     policy.SetMode(AmbientMode::kAmbientWake, 0, 200000, ctx);
-    policy.OnVadChange(true, 201000, ctx);
+    ConfirmSpeechOnset(policy, 201000, ctx);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    policy.OnChannelOpenResult(true, 201200, ctx);
+    policy.OnChannelOpenResult(true, 201400, ctx);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
 
     auto bili_ctx = MakeIdleWsCtx(/*channel_opened=*/true, /*bilibili_active=*/true);
@@ -308,10 +414,10 @@ static void TestWakeWordAndTouchPreemption() {
     policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
 
     // Preempt while streaming closes ambient-opened WSS so WakeNet9 starts fresh.
-    policy.OnVadChange(true, 2000, ctx);
+    ConfirmSpeechOnset(policy, 2000, ctx);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    policy.OnChannelOpenResult(true, 2200, ctx);
+    policy.OnChannelOpenResult(true, 2400, ctx);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
 
     auto p1 = policy.OnPreempted(2500, ctx);
@@ -341,7 +447,7 @@ static void TestMaxSegmentConnectFailureAndServerTimeout() {
     policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
 
     // 1. Silent WSS connect failure -> error cooldown (3000 ms) then recovers.
-    policy.OnVadChange(true, 2000, ctx);
+    ConfirmSpeechOnset(policy, 2000, ctx);
     auto f1 = policy.OnChannelOpenResult(false, 2500, ctx);
     assert(f1.stop_audio_capture && f1.discard_send_queue);
     assert(policy.GetPhase() == AmbientPhase::kCooldown);
@@ -350,26 +456,26 @@ static void TestMaxSegmentConnectFailureAndServerTimeout() {
     policy.OnTick(5500, ctx);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 
-    // 2. Max segment duration cap (11000 ms) during continuous speech.
-    auto o1 = policy.OnVadChange(true, 10000, ctx);
+    // 2. Max segment duration cap (11000 ms) during continuous speech (confirmed at 10180 ms).
+    auto o1 = ConfirmSpeechOnset(policy, 10000, ctx);
     assert(o1.open_channel);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    auto o2 = policy.OnChannelOpenResult(true, 10100, ctx);
+    auto o2 = policy.OnChannelOpenResult(true, 10300, ctx);
     assert(o2.send_start_ambient);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
-    auto t1 = policy.OnTick(20999, ctx);
+    auto t1 = policy.OnTick(21179, ctx);
     assert(!t1.send_stop_listening);
-    auto t2 = policy.OnTick(21000, ctx);
+    auto t2 = policy.OnTick(21180, ctx);
     assert(t2.stop_audio_capture && t2.send_stop_listening);
     assert(policy.GetPhase() == AmbientPhase::kAwaitingServer);
 
     // 3. Missing server response recovers after 8000 ms safety timeout.
-    policy.OnTick(28999, ctx);
+    policy.OnTick(29179, ctx);
     assert(policy.GetPhase() == AmbientPhase::kAwaitingServer);
-    policy.OnTick(29000, ctx);
+    policy.OnTick(29180, ctx);
     assert(policy.GetPhase() == AmbientPhase::kCooldown);
-    policy.OnTick(30000, ctx);
+    policy.OnTick(30180, ctx);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 }
 
@@ -386,32 +492,32 @@ static void TestAllServerIgnoreReasonsAndDisconnect() {
     int64_t t = 2000;
     bool first = true;
     for (const char* reason : reasons) {
-        auto s = policy.OnVadChange(true, t, ctx);
+        auto s = ConfirmSpeechOnset(policy, t, ctx);
         if (first) {
             assert(s.open_channel && !s.send_start_ambient);
             ctx.channel_opened = true;
             ctx.voice_detected = true;
-            auto opened = policy.OnChannelOpenResult(true, t + 100, ctx);
+            auto opened = policy.OnChannelOpenResult(true, t + 280, ctx);
             assert(opened.send_start_ambient);
             first = false;
         } else {
             assert(s.send_start_ambient && !s.open_channel);
         }
-        auto ig = policy.OnServerAmbientResponse("ignore", reason, t + 500, ctx);
+        auto ig = policy.OnServerAmbientResponse("ignore", reason, t + 600, ctx);
         assert(!ig.wake_device && ig.stop_audio_capture && ig.discard_send_queue);
         assert(policy.GetPhase() == AmbientPhase::kCooldown);
-        policy.OnTick(t + 1500, ctx);
+        policy.OnTick(t + 1600, ctx);
         assert(policy.GetPhase() == AmbientPhase::kMonitoring);
         t += 3000;
     }
 
     // Unexpected WSS disconnect mid-stream recovers to cooldown -> monitoring.
-    policy.OnVadChange(true, t, ctx);
+    ConfirmSpeechOnset(policy, t, ctx);
     ctx.channel_opened = false;
-    auto dc = policy.OnChannelClosed(t + 300, ctx);
+    auto dc = policy.OnChannelClosed(t + 400, ctx);
     assert(dc.stop_audio_capture && dc.discard_send_queue);
     assert(policy.GetPhase() == AmbientPhase::kCooldown);
-    policy.OnTick(t + 1300, ctx);
+    policy.OnTick(t + 1400, ctx);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 }
 
@@ -489,8 +595,8 @@ static void TestPttHotChannelBlocksAmbientAndResumesAfterCooldown() {
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
     assert(policy.IsMonitoringDesired());
 
-    // Offline speech now opens a fresh ambient channel cleanly.
-    auto v4 = policy.OnVadChange(true, 34000, offline_ctx);
+    // Offline speech (>= 180 ms) now opens a fresh ambient channel cleanly.
+    auto v4 = ConfirmSpeechOnset(policy, 34000, offline_ctx);
     assert(v4.start_audio_capture && v4.open_channel && !v4.send_start_ambient);
 }
 
@@ -527,7 +633,7 @@ static void TestCloseDuringSpeakingAndManualHoldSuppression() {
 
     // If user starts holding PTT while ambient is opening WSS, OnChannelOpenResult
     // MUST refuse to start ambient streaming and MUST NOT close the freshly opened WSS.
-    auto open_act = policy.OnVadChange(true, 15000, offline_ctx);
+    auto open_act = ConfirmSpeechOnset(policy, 15000, offline_ctx);
     assert(open_act.open_channel);
     auto ptt_hold_ctx = MakeIdleWsCtx(/*channel_opened=*/true, false, true, true,
                                       /*manual_listen_hold_active=*/true);
@@ -544,10 +650,10 @@ static void TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff() {
     policy.SetMode(AmbientMode::kAmbientWake, 0, 1000, ctx);
 
     // 1. Ambient opens WSS #1, receives ignore at t=5000, releases keepalive at t=50000.
-    policy.OnVadChange(true, 2000, ctx);
+    ConfirmSpeechOnset(policy, 2000, ctx);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    policy.OnChannelOpenResult(true, 2200, ctx);
+    policy.OnChannelOpenResult(true, 2400, ctx);
     policy.OnServerAmbientResponse("ignore", "not_target_speaker", 5000, ctx);
     policy.OnTick(6000, ctx);
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
@@ -564,11 +670,11 @@ static void TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff() {
     assert(policy.GetPhase() == AmbientPhase::kMonitoring);
 
     // 2. 100 s later (t=150000), ambient opens WSS #2 -> last_activity_ms_ must be fresh!
-    auto open2 = policy.OnVadChange(true, 150000, ctx);
+    auto open2 = ConfirmSpeechOnset(policy, 150000, ctx);
     assert(open2.open_channel);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    auto res2 = policy.OnChannelOpenResult(true, 150200, ctx);
+    auto res2 = policy.OnChannelOpenResult(true, 150400, ctx);
     assert(res2.send_start_ambient);
     policy.OnServerAmbientResponse("ignore", "no_keyword", 152000, ctx);
     policy.OnTick(153000, ctx);
@@ -598,10 +704,10 @@ static void TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff() {
     // 4. Preempt during active ambient streaming (sets close_channel=true); even if the
     //    superseded OnChannelClosed never reaches the policy because PTT bumped generation
     //    and entered Connecting, the subsequent PTT channel close must STILL enforce 3000 ms cooldown.
-    policy.OnVadChange(true, 190000, ctx);
+    ConfirmSpeechOnset(policy, 190000, ctx);
     ctx.channel_opened = true;
     ctx.voice_detected = true;
-    policy.OnChannelOpenResult(true, 190150, ctx);
+    policy.OnChannelOpenResult(true, 190350, ctx);
     assert(policy.GetPhase() == AmbientPhase::kStreaming);
     auto preempt_active = policy.OnPreempted(190500, ctx);
     assert(preempt_active.close_channel);
@@ -662,6 +768,8 @@ int main(int argc, char** argv) {
         TestCloseDuringSpeakingAndManualHoldSuppression();
     } else if (std::strcmp(name, "keepalive_handoff") == 0) {
         TestAmbientKeepaliveNoStaleTimestampAndWarmHandoff();
+    } else if (std::strcmp(name, "onset_debounce") == 0) {
+        TestVadOnsetDebounceFiltersShortNoiseAndPreservesSpeech();
     } else {
         std::fprintf(stderr, "Unknown case: %s\n", name);
         return 2;
@@ -767,6 +875,9 @@ class AmbientListenPolicyHostTests(unittest.TestCase):
     def test_ambient_keepalive_no_stale_timestamp_and_warm_handoff(self):
         self._run_case("keepalive_handoff")
 
+    def test_vad_onset_debounce_filters_short_noise_and_preserves_preroll(self):
+        self._run_case("onset_debounce")
+
 
 class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
     def test_protocol_supports_ambient_mode_and_downlink_dispatch(self):
@@ -821,6 +932,8 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
 
         self.assertEqual(zh_lang["strings"].get("AMBIENT_CAPTURING"), "采声中")
         self.assertEqual(en_lang["strings"].get("AMBIENT_CAPTURING"), "Capturing")
+        self.assertEqual(zh_lang["strings"].get("AMBIENT_WAKE"), "倾听中")
+        self.assertEqual(en_lang["strings"].get("AMBIENT_WAKE"), "Listening")
 
         # Synchronous wake handoff before tts:start arrives.
         wake_match = re.search(
@@ -854,8 +967,9 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(fn_match, f"{fn_name} not found")
             self.assertIn("AbortAmbientForPreemption();", fn_match.group(0))
 
-        # Status bar micro-hint in idle capture_only mode and silent connect guard.
+        # Status bar micro-hint in idle capture_only & ambient_wake modes and silent connect guard.
         self.assertIn("Lang::Strings::AMBIENT_CAPTURING", app_cc)
+        self.assertIn("Lang::Strings::AMBIENT_WAKE", app_cc)
         self.assertIn("ambient_silent_opening_", app_cc)
         self.assertIn("audio_channel_generation_", app_cc)
         self.assertIn("closed_while_idle", app_cc)
@@ -889,7 +1003,9 @@ class AmbientProtocolAndAudioIntegrationTests(unittest.TestCase):
         self.assertIn('"self.audio_input.set_ambient_mode"', board_cc)
         self.assertIn("ResolveAmbientDurationMinutes", board_cc)
         self.assertIn("ShouldPersistAmbientModeToNvs", board_cc)
-        self.assertIn('settings.GetString("ambient_mode", "off")', board_cc)
+        self.assertIn("CONFIG_CORES3_DEFAULT_AMBIENT_WAKE", board_cc)
+        self.assertIn('kDefaultAmbientMode = "ambient_wake"', board_cc)
+        self.assertIn('settings.GetString("ambient_mode", "")', board_cc)
         self.assertIn('settings.SetString("ambient_mode"', board_cc)
         self.assertIn('"remaining_minutes"', board_cc)
 

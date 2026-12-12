@@ -130,6 +130,11 @@ void Application::Initialize() {
             auto& board = Board::GetInstance();
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             board.GetDisplay()->SetChatMessage("assistant", ready.title.c_str());
+            {
+                std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                idle_emotion_policy_.ResetSleepyDebounce();
+                last_idle_emotion_ = "music";
+            }
             board.GetDisplay()->SetEmotion("music");
             SyncAmbientEnvironment();
             if (GetDeviceState() == kDeviceStateListening) {
@@ -149,16 +154,16 @@ void Application::Initialize() {
             if (!error.empty()) {
                 board.GetDisplay()->ShowNotification(error.c_str(), 5000);
             }
+            SyncAmbientEnvironment();
             if (!bilibili_playback_.IsActive() && GetDeviceState() == kDeviceStateIdle) {
                 if (last_error_message_.empty()) {
                     board.GetDisplay()->ClearChatMessages();
-                    board.GetDisplay()->SetEmotion("sleepy");
+                    RefreshIdleEmotion(/*force=*/true);
                 }
                 if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
                     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
                 }
             }
-            SyncAmbientEnvironment();
         });
     });
     if (!bilibili_playback_.Start()) {
@@ -265,6 +270,10 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            {
+                std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                idle_emotion_policy_.OnError();
+            }
             AbortAmbientForPreemption();
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
@@ -400,6 +409,9 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
             HandleAmbientTickEvent();
+            if (GetDeviceState() == kDeviceStateIdle && last_error_message_.empty()) {
+                RefreshIdleEmotion(/*force=*/false);
+            }
 
             // Safety recovery if server sent ambient:wake but never followed up with tts:start.
             if (ambient_wake_awaiting_tts_.load(std::memory_order_acquire) &&
@@ -779,6 +791,10 @@ void Application::InitializeProtocol() {
                 // closed socket (e.g., ambient preemption immediately starting PTT).
                 return;
             }
+            {
+                std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                idle_emotion_policy_.OnChannelClosed();
+            }
             const bool currently_idle = (GetDeviceState() == kDeviceStateIdle);
             const auto ctx = BuildAmbientContext();
             AmbientActions ambient_actions;
@@ -788,6 +804,7 @@ void Application::InitializeProtocol() {
             }
             if (closed_while_idle || currently_idle) {
                 ApplyAmbientActions(ambient_actions);
+                RefreshIdleEmotion(/*force=*/false);
                 return;
             }
 #if CONFIG_BILIBILI_AUDIO_ENABLED
@@ -852,6 +869,10 @@ void Application::InitializeProtocol() {
                 // Transition synchronously on the receive task so immediate WSS
                 // binary pre-buffer frames following tts:start in the same TCP
                 // read buffer are never dropped or wiped by a deferred reset.
+                {
+                    std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                    idle_emotion_policy_.OnTtsStarted();
+                }
                 ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
                 aborted_.store(false);
                 const bool entering_speaking = GetDeviceState() != kDeviceStateSpeaking &&
@@ -904,6 +925,10 @@ void Application::InitializeProtocol() {
                 }
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
+            {
+                std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                idle_emotion_policy_.OnSttReceived(NowMs());
+            }
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 std::vector<TextGlyph> glyphs;
@@ -912,10 +937,11 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
+                    RefreshIdleEmotion(/*force=*/false);
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
@@ -928,7 +954,32 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
-                McpServer::GetInstance().ParseMessage(payload);
+                auto method = cJSON_GetObjectItem(payload, "method");
+                const bool is_tool_call =
+                    cJSON_IsString(method) && strcmp(method->valuestring, "tools/call") == 0;
+                if (is_tool_call) {
+                    struct McpCallBusyGuard {
+                        Application* app;
+                        std::atomic<bool> completed{false};
+                        explicit McpCallBusyGuard(Application* a) : app(a) {
+                            app->OnMcpToolCallStarted();
+                        }
+                        void Complete() {
+                            if (!completed.exchange(true, std::memory_order_acq_rel)) {
+                                app->OnMcpToolCallFinished();
+                            }
+                        }
+                        ~McpCallBusyGuard() { Complete(); }
+                    };
+                    auto guard = std::make_shared<McpCallBusyGuard>(this);
+                    McpServer::GetInstance().ParseMessage(
+                        payload, [this, guard](const std::string& response_payload) {
+                            guard->Complete();
+                            SendMcpMessage(response_payload);
+                        });
+                } else {
+                    McpServer::GetInstance().ParseMessage(payload);
+                }
             }
         } else if (strcmp(type->valuestring, "system") == 0) {
             auto command = cJSON_GetObjectItem(root, "command");
@@ -1002,6 +1053,10 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
 void Application::Alert(const char* status, const char* message, const char* emotion,
                         const std::string_view& sound) {
     ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
+    {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        last_idle_emotion_.clear();
+    }
     auto display = Board::GetInstance().GetDisplay();
     display->SetStatus(status);
     display->SetEmotion(emotion);
@@ -1016,11 +1071,7 @@ void Application::DismissAlert() {
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(GetIdleStatusText());
-#if CONFIG_BILIBILI_AUDIO_ENABLED
-        display->SetEmotion(bilibili_playback_.IsActive() ? "music" : "sleepy");
-#else
-        display->SetEmotion("sleepy");
-#endif
+        RefreshIdleEmotion(/*force=*/true);
         display->SetChatMessage("system", "");
     }
 }
@@ -1268,6 +1319,10 @@ void Application::HandleStopListeningEvent() {
                 }
             }
             protocol_->SendStopListening();
+            {
+                std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+                idle_emotion_policy_.OnListeningStopped(NowMs());
+            }
         }
         SetDeviceState(kDeviceStateIdle);
     }
@@ -1276,6 +1331,10 @@ void Application::HandleStopListeningEvent() {
 void Application::HandleCancelListeningEvent() {
     auto state = GetDeviceState();
     pending_manual_listening_ = false;
+    {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        idle_emotion_policy_.OnListeningCancelled();
+    }
 
     if (state == kDeviceStateAudioTesting) {
         audio_service_.EnableAudioTesting(false);
@@ -1434,6 +1493,11 @@ void Application::HandleStateChangedEvent() {
     if (new_state != kDeviceStateSpeaking) {
         ambient_wake_awaiting_tts_.store(false, std::memory_order_release);
     }
+    if (new_state != kDeviceStateIdle) {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        last_idle_emotion_.clear();
+        idle_emotion_policy_.ResetSleepyDebounce();
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1451,19 +1515,10 @@ void Application::HandleStateChangedEvent() {
             // otherwise wipe the status, emotion, and chat message.
             if (last_error_message_.empty()) {
                 display->SetStatus(GetIdleStatusText());
-#if CONFIG_BILIBILI_AUDIO_ENABLED
-                if (bilibili_playback_.IsActive()) {
-                    display->SetEmotion("music");
-                } else {
-                    display->ClearChatMessages();  // Clear messages first
-                    display->SetEmotion(
-                        "sleepy");  // Then set emotion (wechat mode checks child count)
+                if (!IsBilibiliActive()) {
+                    display->ClearChatMessages();  // Clear messages first (wechat mode checks child count)
                 }
-#else
-                display->ClearChatMessages();  // Clear messages first
-                display->SetEmotion(
-                    "sleepy");  // Then set emotion (wechat mode checks child count)
-#endif
+                RefreshIdleEmotion(/*force=*/true);
             }
             break;
         case kDeviceStateConnecting:
@@ -1609,6 +1664,7 @@ void Application::RegisterBilibiliTools() {
             }
             Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             SyncAmbientEnvironment();
+            RefreshIdleEmotion(/*force=*/false);
         });
 
     mcp_server.AddTool("self.bilibili.stop", "Stop the current Bilibili audio playback.",
@@ -1629,18 +1685,53 @@ bool Application::StopBilibiliPlayback() {
     bool had_active_playback = bilibili_playback_.Stop();
     if (had_active_playback && GetDeviceState() == kDeviceStateIdle) {
         auto& board = Board::GetInstance();
+        SyncAmbientEnvironment();
         if (last_error_message_.empty()) {
             board.GetDisplay()->ClearChatMessages();
-            board.GetDisplay()->SetEmotion("sleepy");
+            RefreshIdleEmotion(/*force=*/true);
         }
         if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
             board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         }
-        SyncAmbientEnvironment();
     }
     return had_active_playback;
 }
 #endif
+
+bool Application::IsBilibiliPlaying() const {
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return false;
+    }
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    return bilibili_playback_.IsPlaying();
+#else
+    return false;
+#endif
+}
+
+void Application::InterruptMusicPlayback() {
+#if CONFIG_BILIBILI_AUDIO_ENABLED
+    Schedule([this]() {
+        // Strictly refuse to interrupt AI speech; only stop active Bilibili music in Idle.
+        if (GetDeviceState() != kDeviceStateIdle || !bilibili_playback_.IsPlaying()) {
+            return;
+        }
+        if (StopBilibiliPlayback()) {
+            ESP_LOGI(TAG, "Bilibili playback interrupted by touchpad");
+            // Defer one main-loop pass so finished_callback_ (queued by Stop()) and
+            // SyncAmbientEnvironment() finish updating status text before showing the banner.
+            Schedule([this]() {
+                if (GetDeviceState() == kDeviceStateIdle && !IsBilibiliActive() &&
+                    last_error_message_.empty()) {
+                    if (auto* display = Board::GetInstance().GetDisplay()) {
+                        display->ShowNotification("已停止播放", 1200);
+                    }
+                }
+            });
+        }
+    });
+#endif
+}
 
 void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
     AbortAmbientForPreemption();
@@ -1908,7 +1999,7 @@ bool Application::CanEnterSleepMode() {
     }
 #endif
 
-    if (IsAmbientSessionActive()) {
+    if (IsAmbientSessionActive() || IsIdleBusy()) {
         return false;
     }
 
@@ -2002,6 +2093,33 @@ bool Application::IsAmbientSessionActive() const {
     return ambient_policy_.IsSessionActive();
 }
 
+bool Application::IsAmbientWakeActive() const {
+    std::lock_guard<std::mutex> lock(ambient_mutex_);
+    return ambient_policy_.IsAmbientWakeEnabled();
+}
+
+bool Application::IsIdleBusy() const {
+    std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+    return idle_emotion_policy_.IsThinkingOrMcpBusy(NowMs());
+}
+
+void Application::OnMcpToolCallStarted() {
+    {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        idle_emotion_policy_.OnMcpToolCallStarted(NowMs());
+    }
+    Schedule([this]() { RefreshIdleEmotion(/*force=*/false); });
+}
+
+void Application::OnMcpToolCallFinished() {
+    const bool channel_opened = protocol_ && protocol_->IsAudioChannelOpened();
+    {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        idle_emotion_policy_.OnMcpToolCallFinished(NowMs(), channel_opened);
+    }
+    Schedule([this]() { RefreshIdleEmotion(/*force=*/false); });
+}
+
 AmbientContext Application::BuildAmbientContext() const {
     AmbientContext ctx;
     ctx.is_idle = (GetDeviceState() == kDeviceStateIdle);
@@ -2019,6 +2137,9 @@ const char* Application::GetIdleStatusText() const {
     if (ambient_policy_.ShouldShowCapturingStatus()) {
         return Lang::Strings::AMBIENT_CAPTURING;
     }
+    if (ambient_policy_.ShouldShowAmbientWakeStatus()) {
+        return Lang::Strings::AMBIENT_WAKE;
+    }
     return Lang::Strings::STANDBY;
 }
 
@@ -2027,6 +2148,32 @@ void Application::RefreshIdleStatusBar() {
         auto* display = Board::GetInstance().GetDisplay();
         if (display != nullptr) {
             display->SetStatus(GetIdleStatusText());
+        }
+    }
+}
+
+void Application::RefreshIdleEmotion(bool force) {
+    if (GetDeviceState() != kDeviceStateIdle || !last_error_message_.empty()) {
+        return;
+    }
+    const bool is_music = IsBilibiliActive();
+    const bool channel_opened = protocol_ && protocol_->IsAudioChannelOpened();
+    const bool ambient_wake_active = IsAmbientWakeActive();
+    const int64_t now_ms = NowMs();
+
+    const char* emotion = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(idle_emotion_mutex_);
+        const char* next =
+            idle_emotion_policy_.Evaluate(now_ms, is_music, channel_opened, ambient_wake_active);
+        if (force || last_idle_emotion_ != next) {
+            last_idle_emotion_ = next;
+            emotion = next;
+        }
+    }
+    if (emotion != nullptr) {
+        if (auto* display = Board::GetInstance().GetDisplay()) {
+            display->SetEmotion(emotion);
         }
     }
 }
@@ -2041,7 +2188,7 @@ void Application::UpdateAmbientTimer() {
         need_fast_timer = ambient_policy_.ShouldRunFastTimer();
     }
     if (need_fast_timer && !ambient_timer_running_) {
-        esp_timer_start_periodic(ambient_timer_handle_, 100000);  // 100 ms
+        esp_timer_start_periodic(ambient_timer_handle_, 60000);  // 60 ms (matches Opus frame)
         ambient_timer_running_ = true;
     } else if (!need_fast_timer && ambient_timer_running_) {
         esp_timer_stop(ambient_timer_handle_);
@@ -2069,6 +2216,7 @@ AmbientStatus Application::SetAmbientMode(AmbientMode mode, int duration_minutes
              AmbientModeToString(status.mode), duration_minutes, status.active ? 1 : 0,
              status.monitoring_now ? 1 : 0, status.remaining_minutes);
     ApplyAmbientActions(actions);
+    RefreshIdleEmotion(/*force=*/false);
     return status;
 }
 
@@ -2134,6 +2282,7 @@ void Application::ApplyAmbientActions(const AmbientActions& actions) {
 
     if (actions.refresh_status_bar) {
         RefreshIdleStatusBar();
+        RefreshIdleEmotion(/*force=*/false);
     }
 }
 

@@ -22,6 +22,7 @@
         "SWITCH_TO_4G_NETWORK": "Switching to 4G...",
         "STANDBY": "Standby",
         "AMBIENT_CAPTURING": "Capturing",
+        "AMBIENT_WAKE": "Listening",
         "CONNECT_TO": "Connect to ",
         "CONNECTING": "Connecting...",
         "PTT_CONNECTING": "Connecting, keep holding...",

@@ -48,6 +48,7 @@ public:
     void OnAudioOutputDrained();
 
     bool IsActive() const;
+    bool IsPlaying() const { return playing_.load(std::memory_order_acquire); }
     bool IsCurrentGeneration(uint32_t generation) const;
     void SetReadyCallback(ReadyCallback callback);
     void SetFinishedCallback(FinishedCallback callback);
@@ -78,6 +79,7 @@ private:
     std::atomic<uint32_t> generation_{0};
     std::atomic<bool> worker_stopped_{false};
     std::atomic<bool> prewarm_cancelled_{false};
+    std::atomic<bool> playing_{false};
     State state_ = State::Idle;
     bool worker_started_ = false;
     bool prewarm_requested_ = false;
@@ -101,6 +103,10 @@ private:
     void HandleMediaFinished(uint32_t generation, std::string error);
     void FailRequest(const std::shared_ptr<Request>& request, std::string error);
     uint32_t AdvanceGeneration();
+    void SetStateLocked(State next) {
+        state_ = next;
+        playing_.store(next == State::Playing, std::memory_order_release);
+    }
     bool ArmOutputTimerLocked(uint32_t generation);
     void CancelOutputTimerLocked();
     bool ArmRequestTimerLocked(uint32_t generation);
