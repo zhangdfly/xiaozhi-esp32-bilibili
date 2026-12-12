@@ -568,6 +568,86 @@ static void TestMusicInterruptOnlyFullMatrix() {
     assert(!guard.IsPttActive());
 }
 
+static void TestTouchConfigVersionedMigrationAndGraceResolver() {
+    static_assert(kCoreS3TouchConfigVersion == 2);
+    assert(ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode::kMusicInterruptOnly) == 3000);
+    assert(ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode::kDisabled) == 3000);
+    assert(ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode::kLongPress) == 3000);
+    assert(ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode::kShortTap) == 3000);
+    assert(ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode::kPushToTalk) == 15000);
+
+    // 1. Legacy pre-v2 NVS residue (push_to_talk + 0x0 margins, unset touch_cfg_ver=0)
+    //    must migrate once to compiled default (music_interrupt_only + 20x18 + ver=2)
+    //    and request one-time ambient_wake sync when CONFIG_CORES3_DEFAULT_AMBIENT_WAKE=y.
+    CoreS3PersistedTouchConfig legacy_v0;
+    legacy_v0.saved_version = 0;
+    legacy_v0.saved_mode = "push_to_talk";
+    legacy_v0.saved_long_press_ms = 2400;
+    legacy_v0.saved_edge_margin_x = 0;
+    legacy_v0.saved_edge_margin_y = 0;
+    const auto r0 = ResolveCoreS3TouchConfig(legacy_v0, TouchChatMode::kMusicInterruptOnly,
+                                             kCoreS3DefaultLongPressMs, true);
+    assert(r0.migrated);
+    assert(r0.should_sync_default_ambient_wake);
+    assert(r0.config_version == 2);
+    assert(r0.mode == TouchChatMode::kMusicInterruptOnly);
+    assert(r0.long_press_ms == 1500);
+    assert(r0.edge_margin_x == 20);
+    assert(r0.edge_margin_y == 18);
+
+    // 2. Legacy v1 migration with CONFIG_CORES3_DEFAULT_AMBIENT_WAKE=n must not force ambient_wake.
+    CoreS3PersistedTouchConfig legacy_v1 = legacy_v0;
+    legacy_v1.saved_version = 1;
+    const auto r1 = ResolveCoreS3TouchConfig(legacy_v1, TouchChatMode::kMusicInterruptOnly,
+                                             kCoreS3DefaultLongPressMs, false);
+    assert(r1.migrated);
+    assert(!r1.should_sync_default_ambient_wake);
+    assert(r1.config_version == 2);
+    assert(r1.mode == TouchChatMode::kMusicInterruptOnly);
+    assert(r1.edge_margin_x == 20 && r1.edge_margin_y == 18);
+
+    // 3. Once touch_cfg_ver == 2, explicit user MCP choices (push_to_talk, custom margins,
+    //    long_press, disabled) MUST be respected across reboots without overwriting!
+    CoreS3PersistedTouchConfig user_ptt_v2;
+    user_ptt_v2.saved_version = 2;
+    user_ptt_v2.saved_mode = "push_to_talk";
+    user_ptt_v2.saved_long_press_ms = 2200;
+    user_ptt_v2.saved_edge_margin_x = 0;
+    user_ptt_v2.saved_edge_margin_y = 12;
+    const auto r2 = ResolveCoreS3TouchConfig(user_ptt_v2, TouchChatMode::kMusicInterruptOnly,
+                                             kCoreS3DefaultLongPressMs, true);
+    assert(!r2.migrated);
+    assert(!r2.should_sync_default_ambient_wake);
+    assert(r2.config_version == 2);
+    assert(r2.mode == TouchChatMode::kPushToTalk);
+    assert(r2.long_press_ms == 2200);
+    assert(r2.edge_margin_x == 0);
+    assert(r2.edge_margin_y == 12);
+
+    CoreS3PersistedTouchConfig user_disabled_v2;
+    user_disabled_v2.saved_version = 2;
+    user_disabled_v2.saved_mode = "disabled";
+    const auto r3 = ResolveCoreS3TouchConfig(user_disabled_v2, TouchChatMode::kMusicInterruptOnly,
+                                             kCoreS3DefaultLongPressMs, true);
+    assert(!r3.migrated);
+    assert(!r3.should_sync_default_ambient_wake);
+    assert(r3.mode == TouchChatMode::kDisabled);
+    assert(r3.edge_margin_x == 20 && r3.edge_margin_y == 18);
+
+    // 4. Future config version (> 2) is also respected untouched.
+    CoreS3PersistedTouchConfig future_v3;
+    future_v3.saved_version = 3;
+    future_v3.saved_mode = "long_press";
+    future_v3.saved_long_press_ms = 1800;
+    const auto r4 = ResolveCoreS3TouchConfig(future_v3, TouchChatMode::kMusicInterruptOnly,
+                                             kCoreS3DefaultLongPressMs, true);
+    assert(!r4.migrated);
+    assert(!r4.should_sync_default_ambient_wake);
+    assert(r4.config_version == 3);
+    assert(r4.mode == TouchChatMode::kLongPress);
+    assert(r4.long_press_ms == 1800);
+}
+
 int main() {
     TestModeParsingAndClamping();
     TestLongPressWithReleaseDebounceAndHintCooldown();
@@ -579,6 +659,7 @@ int main() {
     TestPushToTalkDebounceCancelCommitDriftAndGlitch();
     TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch();
     TestMusicInterruptOnlyFullMatrix();
+    TestTouchConfigVersionedMigrationAndGraceResolver();
     std::printf("CoreS3TouchGuard host tests passed!\n");
     return 0;
 }
@@ -1355,6 +1436,13 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "kCoreS3DefaultEdgeMarginY",
             "default 20",
             "default 18",
+            "kCoreS3TouchConfigVersionKey",
+            "kCoreS3TouchConfigVersion",
+            "ResolveCoreS3TouchConfig",
+            "ResolveCoreS3IdleExternalChannelGraceMs",
+            "SetIdleExternalChannelGraceMs",
+            "should_sync_default_ambient_wake",
+            '"config_version"',
         ):
             self.assertIn(token, board_cc, f"Missing expected touch token in m5stack_core_s3.cc: {token}")
 

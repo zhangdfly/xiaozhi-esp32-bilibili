@@ -55,6 +55,22 @@ inline constexpr int32_t kCoreS3PttMaxHoldMs = 30000;
 // from cancelling activation while still rejecting fast swipes to the bezel.
 inline constexpr int32_t kCoreS3PttDebounceHysteresisPx = 16;
 
+// Versioned NVS schema for `cores3_touch` so upgrades from legacy pre-v2
+// push_to_talk / edge_margin=0x0 residues cleanly migrate once to the compiled
+// defaults (`music_interrupt_only` + 20x18 px + `ambient_wake`), while
+// preserving all subsequent user/MCP choices once `touch_cfg_ver >= 2`.
+inline constexpr int32_t kCoreS3TouchConfigVersion = 2;
+inline constexpr char kCoreS3TouchConfigVersionKey[] = "touch_cfg_ver";
+static_assert(sizeof(kCoreS3TouchConfigVersionKey) - 1 <= 15,
+              "NVS key must be <= 15 characters");
+
+// Idle non-ambient hot WebSocket grace timeouts before yielding back to
+// ambient_wake: short (3 s) when touch does not initiate manual PTT turns,
+// longer (15 s) in push_to_talk mode so follow-up holds stay warm without
+// locking out ambient_wake for the server's full 120 s keepalive window.
+inline constexpr int64_t kCoreS3IdleExternalChannelGraceMs = 3000;
+inline constexpr int64_t kCoreS3PttIdleExternalChannelGraceMs = 15000;
+
 inline constexpr const char* TouchChatModeToString(TouchChatMode mode) {
     switch (mode) {
         case TouchChatMode::kShortTap:
@@ -126,6 +142,62 @@ inline constexpr int32_t ClampCoreS3EdgeMarginY(int32_t px) {
         return kCoreS3MaxEdgeMarginY;
     }
     return px;
+}
+
+inline constexpr int64_t ResolveCoreS3IdleExternalChannelGraceMs(TouchChatMode mode) {
+    return (mode == TouchChatMode::kPushToTalk) ? kCoreS3PttIdleExternalChannelGraceMs
+                                                : kCoreS3IdleExternalChannelGraceMs;
+}
+
+struct CoreS3PersistedTouchConfig {
+    int32_t saved_version = 0;
+    std::string_view saved_mode;
+    int32_t saved_long_press_ms = 0;
+    int32_t saved_edge_margin_x = -1;
+    int32_t saved_edge_margin_y = -1;
+};
+
+struct CoreS3ResolvedTouchConfig {
+    TouchChatMode mode = TouchChatMode::kMusicInterruptOnly;
+    int32_t long_press_ms = kCoreS3DefaultLongPressMs;
+    int32_t edge_margin_x = kCoreS3DefaultEdgeMarginX;
+    int32_t edge_margin_y = kCoreS3DefaultEdgeMarginY;
+    int32_t config_version = kCoreS3TouchConfigVersion;
+    bool migrated = false;
+    bool should_sync_default_ambient_wake = false;
+};
+
+inline CoreS3ResolvedTouchConfig ResolveCoreS3TouchConfig(
+    const CoreS3PersistedTouchConfig& persisted, TouchChatMode compile_default_mode,
+    int32_t compile_default_long_press_ms = kCoreS3DefaultLongPressMs,
+    bool default_ambient_wake_enabled = true) {
+    CoreS3ResolvedTouchConfig out;
+    out.mode = compile_default_mode;
+    out.long_press_ms = ClampCoreS3LongPressMs(compile_default_long_press_ms);
+    out.edge_margin_x = kCoreS3DefaultEdgeMarginX;
+    out.edge_margin_y = kCoreS3DefaultEdgeMarginY;
+    out.config_version = kCoreS3TouchConfigVersion;
+
+    if (persisted.saved_version < kCoreS3TouchConfigVersion) {
+        out.migrated = true;
+        out.should_sync_default_ambient_wake = default_ambient_wake_enabled;
+        return out;
+    }
+
+    out.config_version = persisted.saved_version;
+    if (auto parsed = ParseTouchChatMode(persisted.saved_mode); parsed.has_value()) {
+        out.mode = *parsed;
+    }
+    if (persisted.saved_long_press_ms > 0) {
+        out.long_press_ms = ClampCoreS3LongPressMs(persisted.saved_long_press_ms);
+    }
+    if (persisted.saved_edge_margin_x >= 0) {
+        out.edge_margin_x = ClampCoreS3EdgeMarginX(persisted.saved_edge_margin_x);
+    }
+    if (persisted.saved_edge_margin_y >= 0) {
+        out.edge_margin_y = ClampCoreS3EdgeMarginY(persisted.saved_edge_margin_y);
+    }
+    return out;
 }
 
 // Anti-accidental-touch state machine for M5Stack CoreS3 FT6336 touchpad.

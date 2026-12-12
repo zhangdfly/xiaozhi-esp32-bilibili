@@ -185,6 +185,7 @@ void AudioService::Stop() {
         ++playback_generation_;
         ambient_streaming_ = false;
         ambient_preroll_ring_.Clear();
+        ambient_recent_max_rms_.store(0, std::memory_order_release);
         ambient_preroll_flush_queue_.clear();
         audio_encode_queue_.clear();
         audio_send_queue_.clear();
@@ -494,6 +495,9 @@ void AudioService::OpusCodecTask() {
             packet->timestamp = task.timestamp;
 
             if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {
+                if (encoder_reset_pending_.exchange(false, std::memory_order_acq_rel)) {
+                    esp_opus_enc_reset(opus_encoder_);
+                }
                 packet->payload.resize(encoder_outbuf_size_);
                 esp_audio_enc_in_frame_t in = {
                     .buffer = (uint8_t*)(task.pcm.data()),
@@ -506,36 +510,38 @@ void AudioService::OpusCodecTask() {
                 };
                 auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
                 if (ret == ESP_AUDIO_ERR_OK) {
-                    packet->payload.resize(out.encoded_bytes);
+                    if (out.encoded_bytes > 0) {
+                        packet->payload.resize(out.encoded_bytes);
 
-                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
-                        bool should_notify_send = false;
-                        {
-                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            const bool send_allowed = (xEventGroupGetBits(event_group_) &
-                                                       AS_EVENT_AUDIO_PROCESSOR_RUNNING) != 0 ||
-                                                      ambient_streaming_;
-                            if (send_allowed) {
-                                /* Never let a full send queue stall encoding: stale realtime
-                                 * audio is useless to the server, so drop the oldest packet. */
-                                if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
-                                    audio_send_queue_.pop_front();
+                        if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                            bool should_notify_send = false;
+                            {
+                                std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                                const bool send_allowed = (xEventGroupGetBits(event_group_) &
+                                                           AS_EVENT_AUDIO_PROCESSOR_RUNNING) != 0 ||
+                                                          ambient_streaming_;
+                                if (send_allowed) {
+                                    /* Never let a full send queue stall encoding: stale realtime
+                                     * audio is useless to the server, so drop the oldest packet. */
+                                    if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                        audio_send_queue_.pop_front();
+                                    }
+                                    audio_send_queue_.push_back(std::move(packet));
+                                    should_notify_send = true;
                                 }
-                                audio_send_queue_.push_back(std::move(packet));
-                                should_notify_send = true;
                             }
-                        }
-                        if (should_notify_send && callbacks_.on_send_queue_available) {
-                            callbacks_.on_send_queue_available();
-                        }
-                    } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
-                        bool testing_queue_full = false;
-                        {
-                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
-                        }
-                        if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
-                            callbacks_.on_audio_testing_queue_full();
+                            if (should_notify_send && callbacks_.on_send_queue_available) {
+                                callbacks_.on_send_queue_available();
+                            }
+                        } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
+                            bool testing_queue_full = false;
+                            {
+                                std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                                testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
+                            }
+                            if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
+                                callbacks_.on_audio_testing_queue_full();
+                            }
                         }
                     }
                     debug_statistics_.encode_count++;
@@ -613,6 +619,8 @@ void AudioService::HandleEngineOutput(std::vector<int16_t>&& data) {
             // Silent ambient standby: keep bounded ~300 ms PCM pre-roll with
             // zero Opus encoding and zero send_queue traffic.
             ambient_preroll_ring_.Push(std::move(data));
+            ambient_recent_max_rms_.store(ambient_preroll_ring_.MaxRecentRms(),
+                                          std::memory_order_release);
         }
     }
     if (stream_now) {
@@ -789,6 +797,7 @@ void AudioService::EnableVoiceProcessing(bool enable) {
             std::lock_guard<std::mutex> lock(audio_queue_mutex_);
             ambient_streaming_ = false;
             ambient_preroll_ring_.Clear();
+            ambient_recent_max_rms_.store(0, std::memory_order_release);
             ambient_preroll_flush_queue_.clear();
         }
         if (!InitializeAudioEngine()) {
@@ -802,6 +811,7 @@ void AudioService::EnableVoiceProcessing(bool enable) {
                 esp_ae_rate_cvt_reset(input_resampler_);
             }
         }
+        encoder_reset_pending_.store(true, std::memory_order_release);
         audio_engine_->EnableVoiceProcessing(true);
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
     } else {
@@ -826,6 +836,7 @@ void AudioService::EnableAmbientMonitoring(bool enable) {
             std::lock_guard<std::mutex> lock(audio_queue_mutex_);
             ambient_streaming_ = false;
             ambient_preroll_ring_.Clear();
+            ambient_recent_max_rms_.store(0, std::memory_order_release);
             ambient_preroll_flush_queue_.clear();
         }
         ambient_monitoring_.store(true, std::memory_order_release);
@@ -838,6 +849,7 @@ void AudioService::EnableAmbientMonitoring(bool enable) {
             std::lock_guard<std::mutex> lock(audio_queue_mutex_);
             ambient_streaming_ = false;
             ambient_preroll_ring_.Clear();
+            ambient_recent_max_rms_.store(0, std::memory_order_release);
             ambient_preroll_flush_queue_.clear();
             if ((xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING) == 0) {
                 audio_encode_queue_.clear();
@@ -859,18 +871,19 @@ void AudioService::SetAmbientStreaming(bool enable, bool discard_send_queue) {
             return;
         }
         if (!ambient_streaming_) {
+            audio_send_queue_.clear();
             ambient_preroll_flush_queue_.clear();
             auto pre_roll = ambient_preroll_ring_.Drain();
+            ambient_recent_max_rms_.store(0, std::memory_order_release);
             for (auto& frame : pre_roll) {
                 if (ambient_preroll_flush_queue_.full()) {
                     ambient_preroll_flush_queue_.pop_front();
                 }
                 ambient_preroll_flush_queue_.push_back(std::move(frame));
             }
+            encoder_reset_pending_.store(true, std::memory_order_release);
             ambient_streaming_ = true;
-            if (!ambient_preroll_flush_queue_.empty()) {
-                audio_queue_cv_.notify_all();
-            }
+            audio_queue_cv_.notify_all();
         }
     } else {
         ambient_streaming_ = false;

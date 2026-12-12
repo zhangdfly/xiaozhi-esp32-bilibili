@@ -146,6 +146,7 @@ public:
     AudioService& GetAudioService() { return audio_service_; }
     AmbientStatus GetAmbientStatus();
     AmbientStatus SetAmbientMode(AmbientMode mode, int duration_minutes);
+    void SetIdleExternalChannelGraceMs(int64_t grace_ms);
 
     /**
      * Reset protocol resources (thread-safe)
@@ -178,6 +179,7 @@ private:
     std::atomic<bool> ambient_silent_opening_{false};
     std::atomic<bool> ambient_wake_awaiting_tts_{false};
     std::atomic<int64_t> ambient_wake_started_ms_{0};
+    std::atomic<int64_t> idle_external_channel_grace_ms_{kAmbientDefaultIdleExternalChannelGraceMs};
     NotifyPlayer notify_player_;
 #if CONFIG_BILIBILI_AUDIO_ENABLED
     BilibiliPlaybackController bilibili_playback_;

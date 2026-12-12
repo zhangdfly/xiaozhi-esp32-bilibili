@@ -145,6 +145,9 @@ public:
     void EnableVoiceProcessing(bool enable);
     void EnableAmbientMonitoring(bool enable);
     void SetAmbientStreaming(bool enable, bool discard_send_queue = false);
+    bool HasAmbientOnsetEnergy(int32_t min_rms = kAmbientDefaultMinOnsetRms) const {
+        return ambient_recent_max_rms_.load(std::memory_order_acquire) >= min_rms;
+    }
     void ClearSendQueue();
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
@@ -215,6 +218,8 @@ private:
     bool audio_engine_initialized_ = false;
     std::atomic<bool> voice_detected_{false};
     std::atomic<bool> ambient_monitoring_{false};
+    std::atomic<int32_t> ambient_recent_max_rms_{0};
+    std::atomic<bool> encoder_reset_pending_{false};
     bool ambient_streaming_ = false;
 #if CONFIG_USE_DEVICE_AEC
     bool device_aec_enabled_ = true;
