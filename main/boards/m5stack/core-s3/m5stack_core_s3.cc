@@ -202,8 +202,10 @@ private:
         TouchChatMode mode = TouchChatMode::kDisabled;
 #elif CONFIG_CORES3_TOUCH_CHAT_LONG_PRESS
         TouchChatMode mode = TouchChatMode::kLongPress;
-#else
+#elif CONFIG_CORES3_TOUCH_CHAT_SHORT_TAP
         TouchChatMode mode = TouchChatMode::kShortTap;
+#else
+        TouchChatMode mode = TouchChatMode::kPushToTalk;
 #endif
 
 #ifdef CONFIG_CORES3_TOUCH_LONG_PRESS_MS
@@ -211,6 +213,8 @@ private:
 #else
         int32_t long_press_ms = kCoreS3DefaultLongPressMs;
 #endif
+        int32_t edge_margin_x = kCoreS3DefaultEdgeMarginX;
+        int32_t edge_margin_y = kCoreS3DefaultEdgeMarginY;
 
         Settings settings("cores3_touch", false);
         std::string saved_mode = settings.GetString("touch_mode", "");
@@ -221,12 +225,25 @@ private:
         if (saved_long_press_ms > 0) {
             long_press_ms = ClampCoreS3LongPressMs(saved_long_press_ms);
         }
+        int32_t saved_edge_margin_x = settings.GetInt("edge_margin_x", -1);
+        if (saved_edge_margin_x >= 0) {
+            edge_margin_x = ClampCoreS3EdgeMarginX(saved_edge_margin_x);
+        }
+        int32_t saved_edge_margin_y = settings.GetInt("edge_margin_y", -1);
+        if (saved_edge_margin_y >= 0) {
+            edge_margin_y = ClampCoreS3EdgeMarginY(saved_edge_margin_y);
+        }
 
         touch_guard_.SetMode(mode);
         touch_guard_.SetLongPressMs(long_press_ms);
-        ESP_LOGI(TAG, "Touchpad guard initialized: mode=%s, long_press_ms=%ld",
+        touch_guard_.SetEdgeMarginX(edge_margin_x);
+        touch_guard_.SetEdgeMarginY(edge_margin_y);
+        ESP_LOGI(TAG,
+                 "Touchpad guard initialized: mode=%s, long_press_ms=%ld, edge_margin=%ldx%ld",
                  TouchChatModeToString(touch_guard_.GetMode()),
-                 static_cast<long>(touch_guard_.GetLongPressMs()));
+                 static_cast<long>(touch_guard_.GetLongPressMs()),
+                 static_cast<long>(touch_guard_.GetEdgeMarginX()),
+                 static_cast<long>(touch_guard_.GetEdgeMarginY()));
     }
 
     void InitializeAmbientMode() {
@@ -259,6 +276,14 @@ private:
         }
         cJSON_AddStringToObject(response, "mode", TouchChatModeToString(touch_guard_.GetMode()));
         cJSON_AddNumberToObject(response, "long_press_ms", touch_guard_.GetLongPressMs());
+        cJSON_AddNumberToObject(response, "edge_margin_x", touch_guard_.GetEdgeMarginX());
+        cJSON_AddNumberToObject(response, "edge_margin_y", touch_guard_.GetEdgeMarginY());
+        cJSON_AddNumberToObject(response, "press_debounce_ms",
+                                CoreS3TouchGuard::GetPttPressDebounceMs());
+        cJSON_AddNumberToObject(response, "min_commit_ms", CoreS3TouchGuard::GetPttMinCommitMs());
+        cJSON_AddNumberToObject(response, "max_hold_ms", CoreS3TouchGuard::GetPttMaxHoldMs());
+        cJSON_AddNumberToObject(response, "screen_width", touch_guard_.GetScreenWidth());
+        cJSON_AddNumberToObject(response, "screen_height", touch_guard_.GetScreenHeight());
         cJSON_AddBoolToObject(response, "boot_wifi_config_tap", true);
         return response;
     }
@@ -266,32 +291,42 @@ private:
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
 
-        mcp_server.AddTool("self.touchpad.get_mode",
-                           "Get the current CoreS3 touchscreen chat trigger mode "
-                           "(`long_press`, `disabled`, or `short_tap`) and long-press threshold.",
-                           PropertyList(), [this](const PropertyList&) -> ToolResult {
-                               cJSON* response = BuildTouchpadStatusJson();
-                               if (response == nullptr) {
-                                   return std::unexpected("Failed to allocate touchpad status");
-                               }
-                               return ReturnValue(response);
-                           });
+        mcp_server.AddTool(
+            "self.touchpad.get_mode",
+            "Get the current CoreS3 touchscreen chat trigger mode (`push_to_talk`, `long_press`, "
+            "`disabled`, or `short_tap`), long-press threshold, center-zone edge margins, and PTT "
+            "timing parameters.",
+            PropertyList(), [this](const PropertyList&) -> ToolResult {
+                cJSON* response = BuildTouchpadStatusJson();
+                if (response == nullptr) {
+                    return std::unexpected("Failed to allocate touchpad status");
+                }
+                return ReturnValue(response);
+            });
 
         mcp_server.AddTool(
             "self.touchpad.set_mode",
             "Set the CoreS3 touchscreen chat trigger mode to prevent accidental child touches.\n"
-            "Valid `mode` values: `long_press` (continuous single-finger hold), `disabled` (voice "
-            "wake only), or `short_tap` (legacy tap). Boot-time short tap for Wi-Fi provisioning "
-            "is always preserved. Only call when an adult explicitly requests changing touch mode.",
-            PropertyList(
-                {Property("mode", kPropertyTypeString),
-                 Property("long_press_ms", kPropertyTypeInteger, 0, 0, kCoreS3MaxLongPressMs)}),
+            "Valid `mode` values: `push_to_talk` (center-zone hold to speak with 4-layer edge and "
+            "palm guard), `long_press` (continuous single-finger hold), `disabled` (voice wake "
+            "only), or `short_tap` (legacy tap). Optional `edge_margin_x` (0-120 px) and "
+            "`edge_margin_y` (0-90 px) tune the PTT edge dead-zone. Boot-time short tap for Wi-Fi "
+            "provisioning is always preserved. Only call when an adult explicitly requests "
+            "changing touch mode.",
+            PropertyList({Property("mode", kPropertyTypeString),
+                          Property("long_press_ms", kPropertyTypeInteger, 0, 0,
+                                   kCoreS3MaxLongPressMs),
+                          Property("edge_margin_x", kPropertyTypeInteger, kCoreS3DefaultEdgeMarginX,
+                                   kCoreS3MinEdgeMarginX, kCoreS3MaxEdgeMarginX),
+                          Property("edge_margin_y", kPropertyTypeInteger, kCoreS3DefaultEdgeMarginY,
+                                   kCoreS3MinEdgeMarginY, kCoreS3MaxEdgeMarginY)}),
             [this](const PropertyList& properties) -> ToolResult {
                 const auto& mode_str = properties["mode"].value<std::string>();
                 auto parsed_mode = ParseTouchChatMode(mode_str);
                 if (!parsed_mode.has_value()) {
                     return std::unexpected(
-                        "Invalid touchpad mode: expected `long_press`, `disabled`, or `short_tap`");
+                        "Invalid touchpad mode: expected `push_to_talk`, `long_press`, "
+                        "`disabled`, or `short_tap`");
                 }
                 int long_press_ms = properties["long_press_ms"].value<int>();
                 if (long_press_ms != 0 && (long_press_ms < kCoreS3MinLongPressMs ||
@@ -299,18 +334,40 @@ private:
                     return std::unexpected(
                         "long_press_ms must be 0 (unchanged) or between 500 and 5000");
                 }
+                const auto& margin_x_prop = properties["edge_margin_x"];
+                const auto& margin_y_prop = properties["edge_margin_y"];
+                const int edge_margin_x = margin_x_prop.value<int>();
+                const int edge_margin_y = margin_y_prop.value<int>();
+                if (margin_x_prop.is_explicitly_set() && !IsValidCoreS3EdgeMarginX(edge_margin_x)) {
+                    return std::unexpected("edge_margin_x must be between 0 and 120");
+                }
+                if (margin_y_prop.is_explicitly_set() && !IsValidCoreS3EdgeMarginY(edge_margin_y)) {
+                    return std::unexpected("edge_margin_y must be between 0 and 90");
+                }
 
                 touch_guard_.SetMode(*parsed_mode);
                 if (long_press_ms >= kCoreS3MinLongPressMs) {
                     touch_guard_.SetLongPressMs(long_press_ms);
                 }
+                if (margin_x_prop.is_explicitly_set()) {
+                    touch_guard_.SetEdgeMarginX(edge_margin_x);
+                }
+                if (margin_y_prop.is_explicitly_set()) {
+                    touch_guard_.SetEdgeMarginY(edge_margin_y);
+                }
 
                 Settings settings("cores3_touch", true);
                 settings.SetString("touch_mode", TouchChatModeToString(*parsed_mode));
                 settings.SetInt("long_press_ms", touch_guard_.GetLongPressMs());
-                ESP_LOGI(TAG, "Touchpad mode updated via MCP: mode=%s, long_press_ms=%ld",
+                settings.SetInt("edge_margin_x", touch_guard_.GetEdgeMarginX());
+                settings.SetInt("edge_margin_y", touch_guard_.GetEdgeMarginY());
+                ESP_LOGI(TAG,
+                         "Touchpad mode updated via MCP: mode=%s, long_press_ms=%ld, "
+                         "edge_margin=%ldx%ld",
                          TouchChatModeToString(*parsed_mode),
-                         static_cast<long>(touch_guard_.GetLongPressMs()));
+                         static_cast<long>(touch_guard_.GetLongPressMs()),
+                         static_cast<long>(touch_guard_.GetEdgeMarginX()),
+                         static_cast<long>(touch_guard_.GetEdgeMarginY()));
 
                 cJSON* response = BuildTouchpadStatusJson();
                 if (response == nullptr) {
@@ -463,7 +520,8 @@ private:
         const int64_t now_ms = esp_timer_get_time() / 1000;
         const bool is_starting = app.GetDeviceState() == kDeviceStateStarting;
 
-        switch (touch_guard_.Update(touch_point.num, now_ms, is_starting)) {
+        switch (touch_guard_.Update(touch_point.num, touch_point.x, touch_point.y, now_ms,
+                                    is_starting)) {
             case TouchAction::kEnterWifiConfig:
                 ESP_LOGI(TAG, "Boot short tap detected, entering Wi-Fi config mode");
                 EnterWifiConfigMode();
@@ -491,6 +549,33 @@ private:
                 });
                 break;
             }
+            case TouchAction::kPttStart:
+                ESP_LOGI(TAG, "Touchpad PTT started at (%d, %d)", touch_point.x, touch_point.y);
+                app.StartListening();
+                break;
+            case TouchAction::kPttCommit:
+                ESP_LOGI(TAG, "Touchpad PTT committed");
+                app.StopListening();
+                break;
+            case TouchAction::kPttCancel:
+                ESP_LOGI(TAG, "Touchpad PTT cancelled (short hold < %ld ms)",
+                         static_cast<long>(CoreS3TouchGuard::GetPttMinCommitMs()));
+                app.CancelListening();
+                if (touch_guard_.ShouldNotifyPttHint(now_ms)) {
+                    // Defer one extra main-loop pass so MAIN_EVENT_STATE_CHANGED
+                    // (Listening -> Idle -> SetStatus) settles before showing the
+                    // hint banner and does not immediately hide it.
+                    app.Schedule([this]() {
+                        Application::GetInstance().Schedule([this]() {
+                            if (auto* display = GetDisplay();
+                                display != nullptr &&
+                                Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                                display->ShowNotification("按住中心说话，松开发送", 1500);
+                            }
+                        });
+                    });
+                }
+                break;
             case TouchAction::kNone:
                 break;
         }

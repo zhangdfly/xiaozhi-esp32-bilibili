@@ -111,9 +111,18 @@ static void TestMultiTouchThumbGlitchVsPalmRejection() {
     assert(ReleaseFully(guard, 11600, false) == TouchAction::kNone);
 }
 
+static TouchAction ReleaseFullyXY(CoreS3TouchGuard& guard, int x, int y, int64_t release_ms,
+                                  bool is_starting_state) {
+    assert(guard.Update(0, x, y, release_ms, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 20, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 40, is_starting_state) == TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 60, is_starting_state) == TouchAction::kNone);
+    return guard.Update(0, x, y, release_ms + 80, is_starting_state);
+}
+
 static void TestBootWifiProvisioningAlwaysPreserved() {
-    for (TouchChatMode mode :
-         {TouchChatMode::kShortTap, TouchChatMode::kLongPress, TouchChatMode::kDisabled}) {
+    for (TouchChatMode mode : {TouchChatMode::kPushToTalk, TouchChatMode::kShortTap,
+                               TouchChatMode::kLongPress, TouchChatMode::kDisabled}) {
         CoreS3TouchGuard guard(mode, 1500);
 
         // Short tap (450 ms < 500 ms; even after 80 ms debounce confirmation, press
@@ -121,13 +130,17 @@ static void TestBootWifiProvisioningAlwaysPreserved() {
         assert(guard.Update(1, 100, true) == TouchAction::kNone);
         assert(ReleaseFully(guard, 550, true) == TouchAction::kEnterWifiConfig);
 
+        // Full-screen privilege during boot: even an edge corner tap (5, 5) enters Wi-Fi config.
+        assert(guard.Update(1, 5, 5, 600, true) == TouchAction::kNone);
+        assert(ReleaseFullyXY(guard, 5, 5, 800, true) == TouchAction::kEnterWifiConfig);
+
         // Long press (>= 500 ms) during kDeviceStateStarting must NOT toggle chat or enter config.
         assert(guard.Update(1, 1000, true) == TouchAction::kNone);
         assert(guard.Update(1, 3000, true) == TouchAction::kNone);
         assert(ReleaseFully(guard, 3100, true) == TouchAction::kNone);
 
         // Touch that began in Starting state and released after leaving Starting must not
-        // spuriously toggle chat or show hint.
+        // spuriously toggle chat, trigger PTT, or show hint.
         assert(guard.Update(1, 4000, true) == TouchAction::kNone);
         assert(ReleaseFully(guard, 4150, false) == TouchAction::kNone);
     }
@@ -170,12 +183,222 @@ static void TestDisabledAndShortTapAndRuntimeSwitch() {
     assert(ReleaseFully(guard, 22300, false) == TouchAction::kNone);
 }
 
+static void TestPushToTalkDefaultsAndMarginValidation() {
+    CoreS3TouchGuard default_guard;
+    assert(default_guard.GetMode() == TouchChatMode::kPushToTalk);
+    assert(default_guard.GetEdgeMarginX() == 56);
+    assert(default_guard.GetEdgeMarginY() == 48);
+    assert(default_guard.GetScreenWidth() == 320);
+    assert(default_guard.GetScreenHeight() == 240);
+    assert(CoreS3TouchGuard::GetPttPressDebounceMs() == 120);
+    assert(CoreS3TouchGuard::GetPttMinCommitMs() == 350);
+    assert(CoreS3TouchGuard::GetPttMaxHoldMs() == 30000);
+
+    assert(std::string_view(TouchChatModeToString(TouchChatMode::kPushToTalk)) == "push_to_talk");
+    assert(ParseTouchChatMode("push_to_talk") == TouchChatMode::kPushToTalk);
+    assert(!ParseTouchChatMode("PUSH_TO_TALK").has_value());
+    assert(!ParseTouchChatMode("ptt").has_value());
+
+    assert(!IsValidCoreS3EdgeMarginX(-1));
+    assert(IsValidCoreS3EdgeMarginX(0));
+    assert(IsValidCoreS3EdgeMarginX(56));
+    assert(IsValidCoreS3EdgeMarginX(120));
+    assert(!IsValidCoreS3EdgeMarginX(121));
+    assert(ClampCoreS3EdgeMarginX(-10) == 0);
+    assert(ClampCoreS3EdgeMarginX(200) == 120);
+
+    assert(!IsValidCoreS3EdgeMarginY(-1));
+    assert(IsValidCoreS3EdgeMarginY(0));
+    assert(IsValidCoreS3EdgeMarginY(48));
+    assert(IsValidCoreS3EdgeMarginY(90));
+    assert(!IsValidCoreS3EdgeMarginY(91));
+    assert(ClampCoreS3EdgeMarginY(-5) == 0);
+    assert(ClampCoreS3EdgeMarginY(150) == 90);
+
+    // Exact default safe-zone boundaries: x in [56, 263], y in [48, 191].
+    assert(default_guard.IsInCenterSafeZone(56, 48));
+    assert(default_guard.IsInCenterSafeZone(263, 191));
+    assert(default_guard.IsInCenterSafeZone(160, 120));
+    assert(!default_guard.IsInCenterSafeZone(55, 120));
+    assert(!default_guard.IsInCenterSafeZone(264, 120));
+    assert(!default_guard.IsInCenterSafeZone(160, 47));
+    assert(!default_guard.IsInCenterSafeZone(160, 192));
+    assert(!default_guard.IsInCenterSafeZone(-1, 120));
+    assert(!default_guard.IsInCenterSafeZone(320, 120));
+    assert(!default_guard.IsInCenterSafeZone(160, -1));
+    assert(!default_guard.IsInCenterSafeZone(160, 240));
+
+    // Extreme margin 0x0 still rejects out-of-range coordinates.
+    default_guard.SetEdgeMarginX(0);
+    default_guard.SetEdgeMarginY(0);
+    assert(default_guard.IsInCenterSafeZone(0, 0));
+    assert(default_guard.IsInCenterSafeZone(319, 239));
+    assert(!default_guard.IsInCenterSafeZone(-1, 0));
+    assert(!default_guard.IsInCenterSafeZone(320, 0));
+    assert(!default_guard.IsInCenterSafeZone(0, 240));
+
+    // Max margin 120x90 -> x in [120, 199], y in [90, 149].
+    default_guard.SetEdgeMarginX(120);
+    default_guard.SetEdgeMarginY(90);
+    assert(default_guard.IsInCenterSafeZone(120, 90));
+    assert(default_guard.IsInCenterSafeZone(199, 149));
+    assert(!default_guard.IsInCenterSafeZone(119, 90));
+    assert(!default_guard.IsInCenterSafeZone(200, 90));
+    assert(!default_guard.IsInCenterSafeZone(120, 89));
+    assert(!default_guard.IsInCenterSafeZone(120, 150));
+}
+
+static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
+    CoreS3TouchGuard guard;  // Defaults to kPushToTalk, 56x48 margins.
+
+    // Four edges and corners are 100% rejected even if held long or slid into center.
+    struct EdgePoint {
+        int x;
+        int y;
+    };
+    const EdgePoint edges[] = {
+        {55, 120},   // Left dead zone
+        {264, 120},  // Right dead zone
+        {160, 47},   // Top dead zone
+        {160, 192},  // Bottom dead zone
+        {0, 0},      // Top-left corner
+        {319, 239},  // Bottom-right corner
+    };
+    int64_t t = 1000;
+    for (const auto& pt : edges) {
+        // Frame 1 on edge, immediately slides to center (160, 120) and holds for 2 s.
+        assert(guard.Update(1, pt.x, pt.y, t, false) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 20, false) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 120, false) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 1000, false) == TouchAction::kNone);
+        assert(!guard.IsPttActive());
+        assert(ReleaseFullyXY(guard, 160, 120, t + 2000, false) == TouchAction::kNone);
+        t += 3000;
+    }
+
+    // Swiping from center straight out to bezel during the 120 ms debounce is rejected.
+    assert(guard.Update(1, 60, 120, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 10, 120, t + 40, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 140, false) == TouchAction::kNone);
+    assert(!guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 160, 120, t + 500, false) == TouchAction::kNone);
+    t += 1000;
+
+    // Strict boundary landing at (56, 48) and (263, 191) activates cleanly after 120 ms.
+    assert(guard.Update(1, 56, 48, t, false) == TouchAction::kNone);
+    assert(guard.Update(1, 56, 48, t + 100, false) == TouchAction::kNone);
+    assert(guard.Update(1, 56, 48, t + 120, false) == TouchAction::kPttStart);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 56, 48, t + 600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+}
+
+static void TestPushToTalkDebounceCancelCommitDriftAndGlitch() {
+    CoreS3TouchGuard guard;
+
+    // 1. Light brush < 120 ms is silently swallowed (never emits kPttStart or kPttCancel).
+    assert(guard.Update(1, 160, 120, 1000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 1100, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 1110, false) == TouchAction::kNone);
+
+    // 2. Short accidental hold: >= 120 ms -> kPttStart, release at +340 ms (< 350 ms) -> kPttCancel.
+    assert(guard.Update(1, 160, 120, 2000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 2120, false) == TouchAction::kPttStart);
+    assert(ReleaseFullyXY(guard, 160, 120, 2460, false) == TouchAction::kPttCancel);
+    // Rate-limited PTT hint: first fires, second within 3000 ms suppressed, after 3000 ms fires.
+    assert(guard.ShouldNotifyPttHint(2540));
+    assert(!guard.ShouldNotifyPttHint(3500));
+    assert(guard.ShouldNotifyPttHint(5540));
+
+    // 3. Exact 350 ms threshold since kPttStart -> kPttCommit.
+    assert(guard.Update(1, 160, 120, 6000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 6120, false) == TouchAction::kPttStart);
+    assert(ReleaseFullyXY(guard, 160, 120, 6470, false) == TouchAction::kPttCommit);
+
+    // 4. Mid-recording drift toward screen edges + 40 ms FT6336 0-point glitch must NOT cut off.
+    assert(guard.Update(1, 160, 120, 8000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 8120, false) == TouchAction::kPttStart);
+    // Small hand drift outside safe center zone while holding.
+    assert(guard.Update(1, 30, 120, 8300, false) == TouchAction::kNone);
+    assert(guard.Update(1, 290, 210, 8500, false) == TouchAction::kNone);
+    // Transient 40 ms capacitive dropout (2 polls of num=0) recovers cleanly.
+    assert(guard.Update(0, 290, 210, 8520, false) == TouchAction::kNone);
+    assert(guard.Update(0, 290, 210, 8540, false) == TouchAction::kNone);
+    assert(guard.Update(1, 285, 205, 8560, false) == TouchAction::kNone);
+    assert(guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 285, 205, 9200, false) == TouchAction::kPttCommit);
+}
+
+static void TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch() {
+    CoreS3TouchGuard guard;
+
+    // 1. Multi-touch on frame 1 locks out until full release even if reduced to 1 finger.
+    assert(guard.Update(2, 160, 120, 1000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 1020, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 2000, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 2100, false) == TouchAction::kNone);
+
+    // 2. Multi-touch during 120 ms debounce locks out until full release.
+    assert(guard.Update(1, 160, 120, 3000, false) == TouchAction::kNone);
+    assert(guard.Update(2, 160, 120, 3060, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 3120, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 4000, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 4100, false) == TouchAction::kNone);
+
+    // 3. Multi-touch while PTT active (< 350 ms) -> immediate kPttCancel + lock until release.
+    assert(guard.Update(1, 160, 120, 5000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 5120, false) == TouchAction::kPttStart);
+    assert(guard.Update(2, 160, 120, 5320, false) == TouchAction::kPttCancel);
+    assert(!guard.IsPttActive());
+    // Staying touched must NOT re-trigger.
+    assert(guard.Update(1, 160, 120, 5500, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 6000, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 6100, false) == TouchAction::kNone);
+
+    // 4. Multi-touch while PTT active (>= 350 ms) -> immediate kPttCommit + lock until release.
+    assert(guard.Update(1, 160, 120, 7000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 7120, false) == TouchAction::kPttStart);
+    assert(guard.Update(2, 160, 120, 7600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+    assert(guard.Update(1, 160, 120, 8000, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 8100, false) == TouchAction::kNone);
+
+    // 5. 30 s safety cap auto-commits at 30000 ms and locks until full release.
+    assert(guard.Update(1, 160, 120, 10000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 10120, false) == TouchAction::kPttStart);
+    assert(guard.Update(1, 160, 120, 40100, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 40120, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+    assert(guard.Update(1, 160, 120, 45000, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 45100, false) == TouchAction::kNone);
+
+    // 6. Clean press works again immediately after safety cap release.
+    assert(guard.Update(1, 160, 120, 50000, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 50120, false) == TouchAction::kPttStart);
+    // Even if MCP switches mode away mid-hold, release still cleanly ends PTT (no stuck mic).
+    guard.SetMode(TouchChatMode::kDisabled);
+    assert(ReleaseFullyXY(guard, 160, 120, 50600, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+
+    // 7. Edge press started in short_tap and switched to push_to_talk mid-press must NOT start PTT.
+    guard.SetMode(TouchChatMode::kShortTap);
+    assert(guard.Update(1, 10, 120, 60000, false) == TouchAction::kNone);
+    guard.SetMode(TouchChatMode::kPushToTalk);
+    assert(guard.Update(1, 160, 120, 60200, false) == TouchAction::kNone);
+    assert(!guard.IsPttActive());
+    assert(ReleaseFullyXY(guard, 160, 120, 60500, false) == TouchAction::kNone);
+}
+
 int main() {
     TestModeParsingAndClamping();
     TestLongPressWithReleaseDebounceAndHintCooldown();
     TestMultiTouchThumbGlitchVsPalmRejection();
     TestBootWifiProvisioningAlwaysPreserved();
     TestDisabledAndShortTapAndRuntimeSwitch();
+    TestPushToTalkDefaultsAndMarginValidation();
+    TestPushToTalkEdgeDeadZoneAndSlideRejection();
+    TestPushToTalkDebounceCancelCommitDriftAndGlitch();
+    TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch();
     std::printf("CoreS3TouchGuard host tests passed!\n");
     return 0;
 }
@@ -905,6 +1128,99 @@ class CoreS3ChildListeningTests(unittest.TestCase):
         erase_fn = re.search(r"void Settings::EraseKey\(.*?\n\}\n", settings_cc, re.DOTALL)
         self.assertIsNotNone(erase_fn)
         self.assertIn("dirty_ = true;", erase_fn.group(0))
+
+    def test_ptt_edge_guard_board_and_application_invariants(self):
+        kconfig = (MAIN_DIR / "Kconfig.projbuild").read_text(encoding="utf-8")
+        self.assertIn("config CORES3_TOUCH_CHAT_PUSH_TO_TALK", kconfig)
+        self.assertIn("default CORES3_TOUCH_CHAT_PUSH_TO_TALK", kconfig)
+
+        board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")
+        self.assertIn(
+            "touch_guard_.Update(touch_point.num, touch_point.x, touch_point.y, now_ms,",
+            board_cc,
+        )
+        for token in (
+            "TouchAction::kPttStart",
+            "TouchAction::kPttCommit",
+            "TouchAction::kPttCancel",
+            "app.StartListening()",
+            "app.StopListening()",
+            "app.CancelListening()",
+            "ShouldNotifyPttHint(now_ms)",
+            "按住中心说话，松开发送",
+            '"edge_margin_x"',
+            '"edge_margin_y"',
+            '"press_debounce_ms"',
+            '"min_commit_ms"',
+            '"max_hold_ms"',
+            '"screen_width"',
+            '"screen_height"',
+            'GetInt("edge_margin_x", -1)',
+            'GetInt("edge_margin_y", -1)',
+            "IsValidCoreS3EdgeMarginX",
+            "IsValidCoreS3EdgeMarginY",
+            "margin_x_prop.is_explicitly_set()",
+            "margin_y_prop.is_explicitly_set()",
+        ):
+            self.assertIn(token, board_cc, f"Missing expected PTT token in m5stack_core_s3.cc: {token}")
+
+        app_h = (MAIN_DIR / "application.h").read_text(encoding="utf-8")
+        for token in (
+            "MAIN_EVENT_CANCEL_LISTENING",
+            "void CancelListening();",
+            "void HandleCancelListeningEvent();",
+            "manual_listen_hold_active_",
+            "pending_manual_listening_",
+        ):
+            self.assertIn(token, app_h)
+
+        app_cc = (MAIN_DIR / "application.cc").read_text(encoding="utf-8")
+        start_fn = re.search(
+            r"void Application::HandleStartListeningEvent\(\).*?\n\}\n",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(start_fn)
+        start_body = start_fn.group(0)
+        for token in (
+            "StopBilibiliPlayback()",
+            "AbortAmbientForPreemption()",
+            "AbortSpeaking(kAbortReasonWakeWordDetected)",
+            "SetListeningMode(kListeningModeManualStop)",
+            "audio_service_.ResetDecoder()",
+            "state == kDeviceStateListening",
+            "state == kDeviceStateConnecting",
+            "Lang::Strings::PTT_LISTENING",
+        ):
+            self.assertIn(token, start_body, f"Missing token in HandleStartListeningEvent: {token}")
+
+        stop_fn = re.search(
+            r"void Application::HandleStopListeningEvent\(\).*?\n\}\n",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(stop_fn)
+        stop_body = stop_fn.group(0)
+        self.assertIn("state == kDeviceStateConnecting", stop_body)
+        self.assertIn("PopPacketFromSendQueue()", stop_body)
+        self.assertIn("protocol_->SendStopListening()", stop_body)
+
+        cancel_fn = re.search(
+            r"void Application::HandleCancelListeningEvent\(\).*?\n\}\n",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(cancel_fn)
+        cancel_body = cancel_fn.group(0)
+        self.assertIn("audio_service_.ClearSendQueue()", cancel_body)
+        self.assertIn("protocol_->SendAbortSpeaking(kAbortReasonNone)", cancel_body)
+        self.assertNotIn("SendStopListening", cancel_body)
+
+        zh_lang = (MAIN_DIR / "assets/locales/zh-CN/language.json").read_text(encoding="utf-8")
+        en_lang = (MAIN_DIR / "assets/locales/en-US/language.json").read_text(encoding="utf-8")
+        self.assertIn('"PTT_LISTENING": "按住说话中… 松开发送"', zh_lang)
+        self.assertIn('"PTT_LISTENING":', en_lang)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1279,13 +1279,15 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
 
     choice CORES3_TOUCH_CHAT_MODE
         prompt "CoreS3 Default Touchscreen Chat Trigger Mode"
-        default CORES3_TOUCH_CHAT_LONG_PRESS if CORES3_CHILD_LISTENING_MODE
-        default CORES3_TOUCH_CHAT_SHORT_TAP
+        default CORES3_TOUCH_CHAT_PUSH_TO_TALK
         help
-            Select the default touchscreen gesture used to trigger
-            ToggleChatState() during normal operation. Short-tap Wi-Fi
-            provisioning during kDeviceStateStarting is always preserved to
-            prevent lockout. Can also be overridden at runtime via NVS / MCP.
+            Select the default touchscreen gesture used to trigger chat during
+            normal operation. Short-tap Wi-Fi provisioning during
+            kDeviceStateStarting is always preserved to prevent lockout. Can
+            also be overridden at runtime via NVS / MCP.
+
+        config CORES3_TOUCH_CHAT_PUSH_TO_TALK
+            bool "Center-zone push-to-talk (4-layer edge-guard anti-accidental touch)"
 
         config CORES3_TOUCH_CHAT_SHORT_TAP
             bool "Short tap (< 500 ms, legacy)"
