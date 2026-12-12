@@ -11,6 +11,7 @@ enum class TouchChatMode : uint8_t {
     kLongPress = 1,
     kDisabled = 2,
     kPushToTalk = 3,
+    kMusicInterruptOnly = 4,
 };
 
 enum class TouchAction : uint8_t {
@@ -21,6 +22,7 @@ enum class TouchAction : uint8_t {
     kPttStart = 4,
     kPttCommit = 5,
     kPttCancel = 6,
+    kInterruptMusic = 7,
 };
 
 inline constexpr int32_t kCoreS3ShortTapMaxMs = 500;
@@ -63,11 +65,16 @@ inline constexpr const char* TouchChatModeToString(TouchChatMode mode) {
             return "disabled";
         case TouchChatMode::kPushToTalk:
             return "push_to_talk";
+        case TouchChatMode::kMusicInterruptOnly:
+            return "music_interrupt_only";
     }
-    return "push_to_talk";
+    return "music_interrupt_only";
 }
 
 inline std::optional<TouchChatMode> ParseTouchChatMode(std::string_view value) {
+    if (value == "music_interrupt_only") {
+        return TouchChatMode::kMusicInterruptOnly;
+    }
     if (value == "push_to_talk") {
         return TouchChatMode::kPushToTalk;
     }
@@ -127,7 +134,14 @@ inline constexpr int32_t ClampCoreS3EdgeMarginY(int32_t px) {
 // 1. Short tap (< 500 ms) anywhere on screen during kDeviceStateStarting always
 //    triggers kEnterWifiConfig regardless of active chat mode or edge margins,
 //    preventing Wi-Fi provisioning lockout.
-// 2. In kPushToTalk mode, 4 hardware guardrails protect against accidental grip
+// 2. In kMusicInterruptOnly mode (default for ambient listening):
+//    - Never interrupts AI speech (kDeviceStateSpeaking) and never interferes
+//      with idle / ambient / listening states (always returns kNone);
+//    - Only when is_music_playing == true, applies the same 4-layer edge-guard
+//      (default 20x18 px margins, strict center landing, single-finger only,
+//      120 ms steady hold debounce) and fires kInterruptMusic ONCE, latched
+//      until full release.
+// 3. In kPushToTalk mode, 4 hardware guardrails protect against accidental grip
 //    and child palm touches:
 //    (a) Four-sided edge dead-zone with strict first-frame landing validation
 //        (edge-to-center slide is 100% rejected; movement hysteresis relaxes
@@ -143,7 +157,7 @@ inline constexpr int32_t ClampCoreS3EdgeMarginY(int32_t px) {
 // from the main Application/MCP task.
 class CoreS3TouchGuard {
 public:
-    CoreS3TouchGuard(TouchChatMode mode = TouchChatMode::kPushToTalk,
+    CoreS3TouchGuard(TouchChatMode mode = TouchChatMode::kMusicInterruptOnly,
                      int32_t long_press_ms = kCoreS3DefaultLongPressMs,
                      int32_t edge_margin_x = kCoreS3DefaultEdgeMarginX,
                      int32_t edge_margin_y = kCoreS3DefaultEdgeMarginY,
@@ -209,16 +223,19 @@ public:
         active_ = false;
         invalidated_ = false;
         long_press_fired_ = false;
+        music_interrupt_fired_ = false;
         ptt_active_ = false;
         started_in_boot_ = false;
         started_in_center_ = false;
+        started_while_music_playing_ = false;
         touch_start_ms_ = 0;
         ptt_started_ms_ = 0;
         release_start_ms_ = -1;
         multi_touch_streak_ = 0;
     }
 
-    TouchAction Update(int touch_count, int x, int y, int64_t now_ms, bool is_starting_state) {
+    TouchAction Update(int touch_count, int x, int y, int64_t now_ms, bool is_starting_state,
+                       bool is_music_playing = false) {
         if (touch_count > 0) {
             if (!active_) {
                 active_ = true;
@@ -226,14 +243,21 @@ public:
                 release_start_ms_ = -1;
                 started_in_boot_ = is_starting_state;
                 started_in_center_ = IsInCenterSafeZone(x, y);
+                started_while_music_playing_ = is_music_playing;
                 long_press_fired_ = false;
+                music_interrupt_fired_ = false;
                 ptt_active_ = false;
                 ptt_started_ms_ = 0;
                 invalidated_ = false;
                 multi_touch_streak_ = (touch_count > 1) ? 1 : 0;
 
-                if (!is_starting_state && GetMode() == TouchChatMode::kPushToTalk) {
+                const TouchChatMode init_mode = GetMode();
+                if (!is_starting_state && init_mode == TouchChatMode::kPushToTalk) {
                     if (touch_count >= 2 || !started_in_center_) {
+                        invalidated_ = true;
+                    }
+                } else if (!is_starting_state && init_mode == TouchChatMode::kMusicInterruptOnly) {
+                    if (!is_music_playing || touch_count >= 2 || !started_in_center_) {
                         invalidated_ = true;
                     }
                 }
@@ -278,6 +302,28 @@ public:
                     ptt_active_ = true;
                     ptt_started_ms_ = now_ms;
                     return TouchAction::kPttStart;
+                }
+                return TouchAction::kNone;
+            }
+
+            if (!is_starting_state && !started_in_boot_ &&
+                mode == TouchChatMode::kMusicInterruptOnly) {
+                if (music_interrupt_fired_ || invalidated_) {
+                    return TouchAction::kNone;
+                }
+                if (!started_while_music_playing_ || !is_music_playing || touch_count >= 2 ||
+                    !started_in_center_) {
+                    invalidated_ = true;
+                    return TouchAction::kNone;
+                }
+                if (!IsInDebounceZone(x, y)) {
+                    invalidated_ = true;
+                    return TouchAction::kNone;
+                }
+                if ((now_ms - touch_start_ms_) >= kCoreS3PttPressDebounceMs) {
+                    music_interrupt_fired_ = true;
+                    invalidated_ = true;
+                    return TouchAction::kInterruptMusic;
                 }
                 return TouchAction::kNone;
             }
@@ -363,7 +409,7 @@ public:
     // Backward-compatible overload for callers/tests without coordinates.
     TouchAction Update(int touch_count, int64_t now_ms, bool is_starting_state) {
         return Update(touch_count, screen_width_ / 2, screen_height_ / 2, now_ms,
-                      is_starting_state);
+                      is_starting_state, false);
     }
 
 private:
@@ -387,9 +433,11 @@ private:
     bool active_ = false;
     bool invalidated_ = false;
     bool long_press_fired_ = false;
+    bool music_interrupt_fired_ = false;
     bool ptt_active_ = false;
     bool started_in_boot_ = false;
     bool started_in_center_ = false;
+    bool started_while_music_playing_ = false;
     bool has_shown_hint_ = false;
     int64_t touch_start_ms_ = 0;
     int64_t ptt_started_ms_ = 0;

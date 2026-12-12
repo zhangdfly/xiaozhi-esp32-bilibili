@@ -1279,12 +1279,15 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
 
     choice CORES3_TOUCH_CHAT_MODE
         prompt "CoreS3 Default Touchscreen Chat Trigger Mode"
-        default CORES3_TOUCH_CHAT_PUSH_TO_TALK
+        default CORES3_TOUCH_CHAT_MUSIC_INTERRUPT_ONLY
         help
-            Select the default touchscreen gesture used to trigger chat during
-            normal operation. Short-tap Wi-Fi provisioning during
-            kDeviceStateStarting is always preserved to prevent lockout. Can
-            also be overridden at runtime via NVS / MCP.
+            Select the default touchscreen gesture used during normal operation.
+            Short-tap Wi-Fi provisioning during kDeviceStateStarting is always
+            preserved to prevent lockout. Can also be overridden at runtime via
+            NVS / MCP.
+
+        config CORES3_TOUCH_CHAT_MUSIC_INTERRUPT_ONLY
+            bool "Music-interrupt-only (4-layer edge-guard; never interrupts speech or ambient listening)"
 
         config CORES3_TOUCH_CHAT_PUSH_TO_TALK
             bool "Center-zone push-to-talk (4-layer edge-guard anti-accidental touch)"
@@ -1298,6 +1301,16 @@ menu "M5Stack CoreS3 Child Hands-Free Listening"
         config CORES3_TOUCH_CHAT_DISABLED
             bool "Disabled (voice wake only; boot Wi-Fi tap still enabled)"
     endchoice
+
+    config CORES3_DEFAULT_AMBIENT_WAKE
+        bool "Enable continuous unawakened ambient_wake listening by default"
+        default y
+        help
+            When NVS audio/ambient_mode has not been explicitly configured,
+            default CoreS3 to continuous unawakened local-VAD ambient_wake
+            listening (duration_minutes=0). An explicit NVS setting (such as
+            "off" via MCP self.audio_input.set_ambient_mode) always overrides
+            this default.
 
     config CORES3_TOUCH_LONG_PRESS_MS
         int "CoreS3 Long-Press Threshold (ms)"

@@ -28,16 +28,21 @@ enum class AmbientMode {
 enum class AmbientPhase {
     kInactive = 0,
     kMonitoring = 1,
-    kOpeningChannel = 2,
-    kStreaming = 3,
-    kAwaitingServer = 4,
-    kCooldown = 5,
-    kWakingUp = 6,
+    kOnsetDebouncing = 2,
+    kOpeningChannel = 3,
+    kStreaming = 4,
+    kAwaitingServer = 5,
+    kCooldown = 6,
+    kWakingUp = 7,
 };
 
 inline constexpr int kAmbientDefaultCaptureDurationMinutes = 60;
 inline constexpr int kAmbientMaxDurationMinutes = 480;
-inline constexpr size_t kAmbientDefaultPreRollFrames = 5;  // 5 * 60 ms = 300 ms
+inline constexpr int64_t kAmbientDefaultVadOnsetDebounceMs = 180;
+// 5 pre-onset frames (300 ms) + 3 onset-debounce frames (180 ms) = 8 frames (480 ms)
+// so draining the ring once 180 ms onset debounce confirms speech preserves the full
+// 300 ms pre-roll before speech onset without clipping the first syllable.
+inline constexpr size_t kAmbientDefaultPreRollFrames = 8;
 
 inline const char* AmbientModeToString(AmbientMode mode) {
     switch (mode) {
@@ -103,6 +108,8 @@ inline std::string FormatStartListeningPayload(std::string_view session_id,
 }
 
 struct AmbientConfig {
+    int64_t vad_onset_debounce_ms =
+        kAmbientDefaultVadOnsetDebounceMs;          // Local VAD onset debounce (filter <180 ms noise)
     int64_t silence_timeout_ms = 1100;              // 1000-1200 ms local VAD silence -> listen:stop
     int64_t max_segment_ms = 11000;                 // 10-12 s max single segment -> listen:stop
     int64_t ignore_cooldown_ms = 1000;              // ~1000 ms cooldown after server ignore
@@ -193,13 +200,17 @@ public:
     bool ShouldSendAudio() const { return phase_ == AmbientPhase::kStreaming; }
     bool ShouldBufferSendAudio() const { return phase_ == AmbientPhase::kOpeningChannel; }
     bool ShouldRunFastTimer() const {
-        return phase_ == AmbientPhase::kStreaming || phase_ == AmbientPhase::kAwaitingServer ||
-               phase_ == AmbientPhase::kCooldown;
+        return phase_ == AmbientPhase::kOnsetDebouncing || phase_ == AmbientPhase::kStreaming ||
+               phase_ == AmbientPhase::kAwaitingServer || phase_ == AmbientPhase::kCooldown;
     }
     bool IsChannelOpenedByAmbient() const { return channel_opened_by_ambient_; }
     bool ShouldShowCapturingStatus() const {
         return mode_ == AmbientMode::kCaptureOnly && IsMonitoringDesired();
     }
+    bool ShouldShowAmbientWakeStatus() const {
+        return mode_ == AmbientMode::kAmbientWake && IsMonitoringDesired();
+    }
+    bool IsAmbientWakeEnabled() const { return mode_ == AmbientMode::kAmbientWake; }
 
     int GetRemainingMinutes(int64_t now_ms) const {
         if (mode_ == AmbientMode::kOff || expires_at_ms_ <= 0) {
@@ -392,16 +403,24 @@ public:
 
         if (phase_ == AmbientPhase::kMonitoring) {
             if (speaking && ctx.playback_idle) {
-                segment_start_ms_ = now_ms;
-                silence_start_ms_ = -1;
-                actions.start_audio_capture = true;
-                if (ctx.channel_opened && channel_opened_by_ambient_) {
-                    phase_ = AmbientPhase::kStreaming;
-                    actions.send_start_ambient = true;
+                if (config_.vad_onset_debounce_ms > 0) {
+                    phase_ = AmbientPhase::kOnsetDebouncing;
+                    onset_start_ms_ = now_ms;
                 } else {
-                    phase_ = AmbientPhase::kOpeningChannel;
-                    actions.open_channel = true;
+                    BeginAmbientCapture(now_ms, ctx, actions);
                 }
+            }
+            return actions;
+        }
+
+        if (phase_ == AmbientPhase::kOnsetDebouncing) {
+            if (!speaking || !ctx.playback_idle) {
+                ResetSessionState(AmbientPhase::kMonitoring);
+                return actions;
+            }
+            if (onset_start_ms_ >= 0 &&
+                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms) {
+                BeginAmbientCapture(now_ms, ctx, actions);
             }
             return actions;
         }
@@ -504,6 +523,20 @@ public:
             return actions;
         }
 
+        if (phase_ == AmbientPhase::kOnsetDebouncing) {
+            if (!CanMonitor(ctx)) {
+                ResetSessionState(AmbientPhase::kInactive);
+                actions.update_monitoring = was_monitoring;
+                actions.refresh_status_bar = was_monitoring;
+            } else if (!was_ambient_channel && post_close_cooldown_until_ms_ > now_ms) {
+                EnterCooldown(now_ms, post_close_cooldown_until_ms_ - now_ms,
+                              /*suspend_monitoring=*/true);
+                actions.update_monitoring = was_monitoring;
+                actions.refresh_status_bar = was_monitoring;
+            }
+            return actions;
+        }
+
         if (phase_ == AmbientPhase::kInactive || phase_ == AmbientPhase::kWakingUp) {
             if (CanMonitor(ctx)) {
                 EnterMonitoringOrPostCloseCooldown(now_ms);
@@ -579,6 +612,18 @@ public:
         }
 
         AmbientActions actions;
+        if (phase_ == AmbientPhase::kOnsetDebouncing) {
+            if (!ctx.playback_idle || !vad_speaking_ || !ctx.voice_detected) {
+                ResetSessionState(AmbientPhase::kMonitoring);
+                return actions;
+            }
+            if (onset_start_ms_ >= 0 &&
+                (now_ms - onset_start_ms_) >= config_.vad_onset_debounce_ms) {
+                BeginAmbientCapture(now_ms, ctx, actions);
+            }
+            return actions;
+        }
+
         if (phase_ == AmbientPhase::kStreaming) {
             const bool max_reached =
                 segment_start_ms_ >= 0 && (now_ms - segment_start_ms_) >= config_.max_segment_ms;
@@ -682,10 +727,25 @@ private:
         }
     }
 
+    void BeginAmbientCapture(int64_t now_ms, const AmbientContext& ctx, AmbientActions& actions) {
+        segment_start_ms_ = now_ms;
+        silence_start_ms_ = -1;
+        onset_start_ms_ = -1;
+        actions.start_audio_capture = true;
+        if (ctx.channel_opened && channel_opened_by_ambient_) {
+            phase_ = AmbientPhase::kStreaming;
+            actions.send_start_ambient = true;
+        } else {
+            phase_ = AmbientPhase::kOpeningChannel;
+            actions.open_channel = true;
+        }
+    }
+
     void ResetSessionState(AmbientPhase next_phase) {
         phase_ = next_phase;
         vad_speaking_ = false;
         monitoring_suspended_during_cooldown_ = false;
+        onset_start_ms_ = -1;
         segment_start_ms_ = -1;
         silence_start_ms_ = -1;
         awaiting_since_ms_ = -1;
@@ -696,6 +756,7 @@ private:
         phase_ = AmbientPhase::kCooldown;
         vad_speaking_ = false;
         monitoring_suspended_during_cooldown_ = suspend_monitoring;
+        onset_start_ms_ = -1;
         segment_start_ms_ = -1;
         silence_start_ms_ = -1;
         awaiting_since_ms_ = -1;
@@ -744,6 +805,7 @@ private:
     bool last_seen_external_channel_opened_ = false;
     bool monitoring_suspended_during_cooldown_ = false;
     int64_t post_close_cooldown_until_ms_ = -1;
+    int64_t onset_start_ms_ = -1;
     int64_t segment_start_ms_ = -1;
     int64_t silence_start_ms_ = -1;
     int64_t awaiting_since_ms_ = -1;

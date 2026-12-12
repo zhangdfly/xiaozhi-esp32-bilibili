@@ -20,6 +20,7 @@
         "SWITCH_TO_4G_NETWORK": "切换到 4G...",
         "STANDBY": "待命",
         "AMBIENT_CAPTURING": "采声中",
+        "AMBIENT_WAKE": "倾听中",
         "CONNECT_TO": "连接 ",
         "CONNECTING": "连接中...",
         "PTT_CONNECTING": "正在连接，请按住…",

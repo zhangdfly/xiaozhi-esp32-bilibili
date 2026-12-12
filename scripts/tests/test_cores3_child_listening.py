@@ -28,16 +28,22 @@ static TouchAction ReleaseFully(CoreS3TouchGuard& guard, int64_t release_ms,
 }
 
 static void TestModeParsingAndClamping() {
+    assert(std::string_view(TouchChatModeToString(TouchChatMode::kMusicInterruptOnly)) ==
+           "music_interrupt_only");
+    assert(std::string_view(TouchChatModeToString(TouchChatMode::kPushToTalk)) == "push_to_talk");
     assert(std::string_view(TouchChatModeToString(TouchChatMode::kShortTap)) == "short_tap");
     assert(std::string_view(TouchChatModeToString(TouchChatMode::kLongPress)) == "long_press");
     assert(std::string_view(TouchChatModeToString(TouchChatMode::kDisabled)) == "disabled");
 
+    assert(ParseTouchChatMode("music_interrupt_only") == TouchChatMode::kMusicInterruptOnly);
+    assert(ParseTouchChatMode("push_to_talk") == TouchChatMode::kPushToTalk);
     assert(ParseTouchChatMode("short_tap") == TouchChatMode::kShortTap);
     assert(ParseTouchChatMode("long_press") == TouchChatMode::kLongPress);
     assert(ParseTouchChatMode("disabled") == TouchChatMode::kDisabled);
     assert(!ParseTouchChatMode("").has_value());
     assert(!ParseTouchChatMode("tap").has_value());
     assert(!ParseTouchChatMode("LONG_PRESS").has_value());
+    assert(!ParseTouchChatMode("MUSIC_INTERRUPT_ONLY").has_value());
 
     assert(ClampCoreS3LongPressMs(100) == kCoreS3MinLongPressMs);
     assert(ClampCoreS3LongPressMs(500) == 500);
@@ -112,17 +118,22 @@ static void TestMultiTouchThumbGlitchVsPalmRejection() {
 }
 
 static TouchAction ReleaseFullyXY(CoreS3TouchGuard& guard, int x, int y, int64_t release_ms,
-                                  bool is_starting_state) {
-    assert(guard.Update(0, x, y, release_ms, is_starting_state) == TouchAction::kNone);
-    assert(guard.Update(0, x, y, release_ms + 20, is_starting_state) == TouchAction::kNone);
-    assert(guard.Update(0, x, y, release_ms + 40, is_starting_state) == TouchAction::kNone);
-    assert(guard.Update(0, x, y, release_ms + 60, is_starting_state) == TouchAction::kNone);
-    return guard.Update(0, x, y, release_ms + 80, is_starting_state);
+                                  bool is_starting_state, bool is_music_playing = false) {
+    assert(guard.Update(0, x, y, release_ms, is_starting_state, is_music_playing) ==
+           TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 20, is_starting_state, is_music_playing) ==
+           TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 40, is_starting_state, is_music_playing) ==
+           TouchAction::kNone);
+    assert(guard.Update(0, x, y, release_ms + 60, is_starting_state, is_music_playing) ==
+           TouchAction::kNone);
+    return guard.Update(0, x, y, release_ms + 80, is_starting_state, is_music_playing);
 }
 
 static void TestBootWifiProvisioningAlwaysPreserved() {
-    for (TouchChatMode mode : {TouchChatMode::kPushToTalk, TouchChatMode::kShortTap,
-                               TouchChatMode::kLongPress, TouchChatMode::kDisabled}) {
+    for (TouchChatMode mode : {TouchChatMode::kMusicInterruptOnly, TouchChatMode::kPushToTalk,
+                               TouchChatMode::kShortTap, TouchChatMode::kLongPress,
+                               TouchChatMode::kDisabled}) {
         CoreS3TouchGuard guard(mode, 1500);
 
         // Short tap (450 ms < 500 ms; even after 80 ms debounce confirmation, press
@@ -185,7 +196,7 @@ static void TestDisabledAndShortTapAndRuntimeSwitch() {
 
 static void TestPushToTalkDefaultsAndMarginValidation() {
     CoreS3TouchGuard default_guard;
-    assert(default_guard.GetMode() == TouchChatMode::kPushToTalk);
+    assert(default_guard.GetMode() == TouchChatMode::kMusicInterruptOnly);
     assert(default_guard.GetEdgeMarginX() == 20);
     assert(default_guard.GetEdgeMarginY() == 18);
     assert(default_guard.GetScreenWidth() == 320);
@@ -249,7 +260,7 @@ static void TestPushToTalkDefaultsAndMarginValidation() {
 }
 
 static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
-    CoreS3TouchGuard guard;  // Defaults to kPushToTalk, 20x18 margins.
+    CoreS3TouchGuard guard(TouchChatMode::kPushToTalk);  // Explicit kPushToTalk, 20x18 margins.
 
     // Four edges and corners are 100% rejected even if held long or slid into center.
     struct EdgePoint {
@@ -334,7 +345,7 @@ static void TestPushToTalkEdgeDeadZoneAndSlideRejection() {
 }
 
 static void TestPushToTalkDebounceCancelCommitDriftAndGlitch() {
-    CoreS3TouchGuard guard;
+    CoreS3TouchGuard guard(TouchChatMode::kPushToTalk);
 
     // 1. Light brush < 120 ms is silently swallowed (never emits kPttStart or kPttCancel).
     assert(guard.Update(1, 160, 120, 1000, false) == TouchAction::kNone);
@@ -370,7 +381,7 @@ static void TestPushToTalkDebounceCancelCommitDriftAndGlitch() {
 }
 
 static void TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch() {
-    CoreS3TouchGuard guard;
+    CoreS3TouchGuard guard(TouchChatMode::kPushToTalk);
 
     // 1. Multi-touch on frame 1 locks out until full release even if reduced to 1 finger.
     assert(guard.Update(2, 160, 120, 1000, false) == TouchAction::kNone);
@@ -429,6 +440,134 @@ static void TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch() {
     assert(ReleaseFullyXY(guard, 160, 120, 60500, false) == TouchAction::kNone);
 }
 
+static void TestMusicInterruptOnlyFullMatrix() {
+    CoreS3TouchGuard guard;  // Default mode: kMusicInterruptOnly, 20x18 px margins.
+    assert(guard.GetMode() == TouchChatMode::kMusicInterruptOnly);
+    assert(guard.GetEdgeMarginX() == 20);
+    assert(guard.GetEdgeMarginY() == 18);
+
+    // 1. Speaking / Idle / Ambient / Listening (is_music_playing == false):
+    //    short taps, 120 ms holds, 2 s long-presses, and palm touches MUST all return kNone.
+    assert(guard.Update(1, 160, 120, 1000, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 1120, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 1500, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 3000, false, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 3100, false, false) == TouchAction::kNone);
+
+    // Quick tap in Idle/Ambient also emits no hint and no chat toggle.
+    assert(guard.Update(1, 160, 120, 4000, false, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 4150, false, false) == TouchAction::kNone);
+
+    // 2. Touch starting while is_music_playing == false (e.g. during Speaking intro)
+    //    must NEVER trigger kInterruptMusic even if music starts while hand stays on screen.
+    assert(guard.Update(1, 160, 120, 5000, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 5060, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 5200, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 6000, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 6100, false, true) == TouchAction::kNone);
+
+    // 3. Music playing (is_music_playing == true): light brush < 120 ms is silently rejected.
+    assert(guard.Update(1, 160, 120, 7000, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 7100, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 7119, false, true) == TouchAction::kNone);
+
+    // 4. Music playing: single finger in center steady >= 120 ms fires kInterruptMusic ONCE
+    //    and stays latched until full release (zero duplicate triggers).
+    assert(guard.Update(1, 160, 120, 8000, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 8100, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 8120, false, true) == TouchAction::kInterruptMusic);
+    assert(guard.Update(1, 160, 120, 8140, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 9000, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, 10000, false, false) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, 10100, false, false) == TouchAction::kNone);
+
+    // Exact 20x18 safe-zone corners (20, 18) and (299, 221) also trigger cleanly after 120 ms.
+    assert(guard.Update(1, 20, 18, 11000, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 20, 18, 11120, false, true) == TouchAction::kInterruptMusic);
+    assert(ReleaseFullyXY(guard, 20, 18, 11200, false, false) == TouchAction::kNone);
+
+    assert(guard.Update(1, 299, 221, 12000, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 315, 237, 12060, false, true) == TouchAction::kNone);  // within 16px slack
+    assert(guard.Update(1, 315, 237, 12120, false, true) == TouchAction::kInterruptMusic);
+    assert(ReleaseFullyXY(guard, 315, 237, 12200, false, false) == TouchAction::kNone);
+
+    // 5. All four edge dead zones & corners rejected even if slid into center and held 2 s.
+    struct Pt {
+        int x;
+        int y;
+    };
+    const Pt edges[] = {{19, 120}, {300, 120}, {160, 17}, {160, 222}, {0, 0}, {319, 239}};
+    int64_t t = 15000;
+    for (const auto& pt : edges) {
+        assert(guard.Update(1, pt.x, pt.y, t, false, true) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 20, false, true) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 120, false, true) == TouchAction::kNone);
+        assert(guard.Update(1, 160, 120, t + 2000, false, true) == TouchAction::kNone);
+        assert(ReleaseFullyXY(guard, 160, 120, t + 2100, false, true) == TouchAction::kNone);
+        t += 3000;
+    }
+
+    // 6. Fast swipe from center straight to bezel during 120 ms debounce is rejected.
+    assert(guard.Update(1, 25, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 3, 120, t + 40, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 140, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 300, false, true) == TouchAction::kNone);
+    t += 1000;
+
+    // 7. Multi-touch / palm rejection (on frame 1 or during 120 ms debounce).
+    assert(guard.Update(2, 160, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 20, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 200, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 300, false, true) == TouchAction::kNone);
+    t += 1000;
+
+    assert(guard.Update(1, 160, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(2, 160, 120, t + 60, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 120, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 300, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 400, false, true) == TouchAction::kNone);
+    t += 1000;
+
+    // 8. Transient 40 ms capacitive dropout during 120 ms hold still succeeds cleanly.
+    assert(guard.Update(1, 160, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(0, 160, 120, t + 40, false, true) == TouchAction::kNone);
+    assert(guard.Update(0, 160, 120, t + 60, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 80, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 120, false, true) == TouchAction::kInterruptMusic);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 200, false, false) == TouchAction::kNone);
+    t += 1000;
+
+    // 9. Music ends mid-debounce -> aborts cleanly without firing kInterruptMusic.
+    assert(guard.Update(1, 160, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 60, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 140, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 200, false, true) == TouchAction::kNone);
+    t += 1000;
+
+    // 10. MCP live edge-margin update (56x48) narrows safe zone immediately.
+    guard.SetEdgeMarginX(56);
+    guard.SetEdgeMarginY(48);
+    assert(guard.Update(1, 40, 120, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 160, false, true) == TouchAction::kNone);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 200, false, true) == TouchAction::kNone);
+    t += 1000;
+    assert(guard.Update(1, 56, 48, t, false, true) == TouchAction::kNone);
+    assert(guard.Update(1, 56, 48, t + 120, false, true) == TouchAction::kInterruptMusic);
+    assert(ReleaseFullyXY(guard, 56, 48, t + 200, false, false) == TouchAction::kNone);
+    t += 1000;
+
+    // 11. Runtime MCP switch from music_interrupt_only -> push_to_talk -> disabled works cleanly.
+    guard.SetEdgeMarginX(20);
+    guard.SetEdgeMarginY(18);
+    guard.SetMode(TouchChatMode::kPushToTalk);
+    assert(guard.Update(1, 160, 120, t, false, false) == TouchAction::kNone);
+    assert(guard.Update(1, 160, 120, t + 120, false, false) == TouchAction::kPttStart);
+    // Switching back to music_interrupt_only mid-PTT still cleanly commits PTT on release!
+    guard.SetMode(TouchChatMode::kMusicInterruptOnly);
+    assert(ReleaseFullyXY(guard, 160, 120, t + 600, false, false) == TouchAction::kPttCommit);
+    assert(!guard.IsPttActive());
+}
+
 int main() {
     TestModeParsingAndClamping();
     TestLongPressWithReleaseDebounceAndHintCooldown();
@@ -439,6 +578,7 @@ int main() {
     TestPushToTalkEdgeDeadZoneAndSlideRejection();
     TestPushToTalkDebounceCancelCommitDriftAndGlitch();
     TestPushToTalkMultiTouchAndMaxHoldAndModeSwitch();
+    TestMusicInterruptOnlyFullMatrix();
     std::printf("CoreS3TouchGuard host tests passed!\n");
     return 0;
 }
@@ -1171,8 +1311,14 @@ class CoreS3ChildListeningTests(unittest.TestCase):
 
     def test_ptt_edge_guard_board_and_application_invariants(self):
         kconfig = (MAIN_DIR / "Kconfig.projbuild").read_text(encoding="utf-8")
+        self.assertIn("config CORES3_TOUCH_CHAT_MUSIC_INTERRUPT_ONLY", kconfig)
+        self.assertIn("default CORES3_TOUCH_CHAT_MUSIC_INTERRUPT_ONLY", kconfig)
         self.assertIn("config CORES3_TOUCH_CHAT_PUSH_TO_TALK", kconfig)
-        self.assertIn("default CORES3_TOUCH_CHAT_PUSH_TO_TALK", kconfig)
+        self.assertIn("config CORES3_DEFAULT_AMBIENT_WAKE", kconfig)
+        self.assertRegex(
+            kconfig,
+            r"config CORES3_DEFAULT_AMBIENT_WAKE[\s\S]*?default y\b",
+        )
 
         board_cc = (CORES3_DIR / "m5stack_core_s3.cc").read_text(encoding="utf-8")
         self.assertIn(
@@ -1180,6 +1326,10 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             board_cc,
         )
         for token in (
+            "TouchAction::kInterruptMusic",
+            "app.IsBilibiliPlaying()",
+            "app.InterruptMusicPlayback()",
+            "music_interrupt_only",
             "TouchAction::kPttStart",
             "TouchAction::kPttCommit",
             "TouchAction::kPttCancel",
@@ -1206,13 +1356,15 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             "default 20",
             "default 18",
         ):
-            self.assertIn(token, board_cc, f"Missing expected PTT token in m5stack_core_s3.cc: {token}")
+            self.assertIn(token, board_cc, f"Missing expected touch token in m5stack_core_s3.cc: {token}")
 
         app_h = (MAIN_DIR / "application.h").read_text(encoding="utf-8")
         for token in (
             "MAIN_EVENT_CANCEL_LISTENING",
             "void CancelListening();",
             "void HandleCancelListeningEvent();",
+            "bool IsBilibiliPlaying() const;",
+            "void InterruptMusicPlayback();",
             "manual_listen_hold_active_",
             "pending_manual_listening_",
             "audio_channel_generation_",
@@ -1220,6 +1372,18 @@ class CoreS3ChildListeningTests(unittest.TestCase):
             self.assertIn(token, app_h)
 
         app_cc = (MAIN_DIR / "application.cc").read_text(encoding="utf-8")
+        interrupt_fn = re.search(
+            r"void Application::InterruptMusicPlayback\(\).*?\n\}\n",
+            app_cc,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(interrupt_fn, "Application::InterruptMusicPlayback not found")
+        interrupt_body = interrupt_fn.group(0)
+        self.assertIn("GetDeviceState() != kDeviceStateIdle", interrupt_body)
+        self.assertIn("bilibili_playback_.IsPlaying()", interrupt_body)
+        self.assertIn("StopBilibiliPlayback()", interrupt_body)
+        self.assertIn("已停止播放", interrupt_body)
+        self.assertNotIn("AbortSpeaking", interrupt_body)
         start_fn = re.search(
             r"void Application::HandleStartListeningEvent\(\).*?\n\}\n",
             app_cc,

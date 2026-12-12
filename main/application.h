@@ -19,6 +19,7 @@
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#include "idle_emotion_policy.h"
 #include "notify/notify_player.h"
 #include "ota.h"
 #include "protocol.h"
@@ -122,6 +123,16 @@ public:
      */
     void CancelListening();
 
+    /**
+     * Lock-free check whether Bilibili music is actively playing (never true during AI speech).
+     */
+    bool IsBilibiliPlaying() const;
+
+    /**
+     * Thread-safe request to stop active Bilibili music playback without aborting AI speech.
+     */
+    void InterruptMusicPlayback();
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -161,6 +172,9 @@ private:
     AudioService audio_service_;
     mutable std::mutex ambient_mutex_;
     AmbientListenPolicy ambient_policy_;
+    mutable std::mutex idle_emotion_mutex_;
+    IdleEmotionPolicy idle_emotion_policy_;
+    std::string last_idle_emotion_;
     std::atomic<bool> ambient_silent_opening_{false};
     std::atomic<bool> ambient_wake_awaiting_tts_{false};
     std::atomic<int64_t> ambient_wake_started_ms_{0};
@@ -224,9 +238,14 @@ private:
     static int64_t NowMs();
     bool IsBilibiliActive() const;
     bool IsAmbientSessionActive() const;
+    bool IsAmbientWakeActive() const;
+    bool IsIdleBusy() const;
     AmbientContext BuildAmbientContext() const;
     const char* GetIdleStatusText() const;
     void RefreshIdleStatusBar();
+    void RefreshIdleEmotion(bool force = false);
+    void OnMcpToolCallStarted();
+    void OnMcpToolCallFinished();
     void UpdateAmbientTimer();
     void ApplyAmbientActions(const AmbientActions& actions);
     void SyncAmbientEnvironment();
